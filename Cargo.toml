@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = ["crates/anvil-cli","crates/anvil-core"
+, "crates/anvil-provider", "crates/anvil-provider-sdk"]
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"]}
