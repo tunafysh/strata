@@ -1,0 +1,43 @@
+package strata:provider@0.1.0;
+
+interface provider {
+    record provider-error {
+        code: string,
+        message: string,
+        retryable: bool,
+    }
+
+    record resource-definition {
+        address: string,
+        resource-type: string,
+        attributes: string,
+    }
+
+    record resource-state {
+        address: string,
+        attributes: string,
+    }
+
+    configure: func(config: string) -> result<_, provider-error>;
+
+    get-schema: func() -> result<string, provider-error>;
+
+    read: func(address: string) ->
+        result<option<resource-state>, provider-error>;
+
+    create: func(definition: resource-definition) ->
+        result<resource-state, provider-error>;
+
+    update: func(
+        current: resource-state,
+        desired: resource-definition
+    ) -> result<resource-state, provider-error>;
+
+    delete: func(state: resource-state) ->
+        result<_, provider-error>;
+}
+
+world provider-world {
+    import strata:process/process@0.1.0;
+    export provider;
+}

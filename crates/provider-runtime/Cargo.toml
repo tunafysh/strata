@@ -1,0 +1,11 @@
+[package]
+name = "strata-provider-runtime"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow.workspace = true
+dotenvy = "0.15.7"
+strata-core = { path = "../core" }
+wasmtime = { version = "51.0.1", features = ["component-model"] }
+wasmtime-wasi = "51.0.1"

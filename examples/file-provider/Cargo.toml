@@ -1,0 +1,18 @@
+[package]
+name = "file-provider"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.component]
+package = "component:file-provider"
+
+[package.metadata.component.dependencies]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen-rt = { version = "0.44.0", features = ["bitflags"] }
+strata-provider-sdk = { path = "../../crates/provider-sdk" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

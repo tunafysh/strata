@@ -1,0 +1,16 @@
+package strata:process@0.1.0;
+
+interface process {
+    record command {
+        program: string,
+        args: list<string>,
+    }
+
+    record output {
+        stdout: string,
+        stderr: string,
+        exit-code: s32,
+    }
+
+    execute: func(cmd: command) -> result<output, string>;
+}

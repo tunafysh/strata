@@ -1,0 +1,7 @@
+[package]
+name = "strata-planner"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+strata-core = { path = "../core" }
