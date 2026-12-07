@@ -1,16 +1,21 @@
+use allocative::Allocative;
 use anyhow::{Context, Result, anyhow, bail};
+use serde::Serialize;
 use starlark::{
     any::ProvidesStaticType,
     environment::{FrozenModule, Globals, GlobalsBuilder, Module},
     eval::{Evaluator, ReturnFileLoader},
-    starlark_module,
+    starlark_module, starlark_simple_value,
     syntax::{AstModule, Dialect},
-    values::{FrozenHeapName, dict::DictRef, none::NoneType},
+    values::{
+        FrozenHeapName, Heap, StarlarkValue, Value, ValueLike, dict::DictRef, none::NoneType,
+        starlark_value,
+    },
 };
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
-    fs,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt, fs,
     path::{Component, Path, PathBuf},
 };
 use strata_core::{
@@ -22,6 +27,43 @@ use strata_core::{
 struct ProviderContext<'a> {
     providers: &'a BTreeMap<String, ProviderSchema>,
     resources: &'a RefCell<BTreeMap<String, ResourceDefinition>>,
+}
+
+#[derive(Allocative, ProvidesStaticType, Serialize)]
+#[serde(transparent)]
+struct SensitiveString(String);
+
+impl fmt::Debug for SensitiveString {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SensitiveString((sensitive value))")
+    }
+}
+
+impl fmt::Display for SensitiveString {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("(sensitive value)")
+    }
+}
+
+starlark_simple_value!(SensitiveString);
+
+#[starlark_value(type = "sensitive_string")]
+impl<'v> StarlarkValue<'v> for SensitiveString {
+    fn add(&self, rhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
+        let rhs = if let Some(rhs) = rhs.unpack_str() {
+            rhs.to_owned()
+        } else if let Some(rhs) = rhs.downcast_ref::<Self>() {
+            rhs.0.clone()
+        } else {
+            return None;
+        };
+        Some(Ok(heap.alloc(Self(format!("{}{rhs}", self.0)))))
+    }
+
+    fn radd(&self, lhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
+        let lhs = lhs.unpack_str()?;
+        Some(Ok(heap.alloc(Self(format!("{lhs}{}", self.0)))))
+    }
 }
 
 #[starlark_module]
@@ -58,12 +100,13 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
             }
         };
         let schema = &provider.resource_schemas[&ty];
-        let attributes = validate_config(config, schema)?;
+        let (attributes, sensitive_attributes) = validate_config(config, schema, eval.heap())?;
         let address = format!("{ty}.{name}");
         let definition = ResourceDefinition {
             address: ResourceId(address.clone()),
             resource_type: ResourceType(ty),
             attributes,
+            sensitive_attributes,
         };
 
         let mut resources = context
@@ -77,13 +120,44 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
 
         Ok(NoneType)
     }
+
+    fn env(#[starlark(require = pos)] name: String) -> anyhow::Result<String> {
+        read_environment(&name)
+    }
+
+    fn secret(#[starlark(require = pos)] name: String) -> anyhow::Result<SensitiveString> {
+        read_environment(&name).map(SensitiveString)
+    }
 }
 
-fn validate_config(
-    config: DictRef<'_>,
+fn read_environment(name: &str) -> anyhow::Result<String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        || name.as_bytes()[0].is_ascii_digit()
+    {
+        bail!("Invalid environment variable name `{name}`.");
+    }
+
+    match std::env::var(name) {
+        Ok(value) => Ok(value),
+        Err(std::env::VarError::NotPresent) => {
+            bail!("Environment variable `{name}` is not set.")
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("Environment variable `{name}` is not valid Unicode.")
+        }
+    }
+}
+
+fn validate_config<'v>(
+    config: DictRef<'v>,
     schema: &ResourceSchema,
-) -> anyhow::Result<ResourceAttributes> {
+    heap: Heap<'v>,
+) -> anyhow::Result<(ResourceAttributes, BTreeSet<String>)> {
     let mut attributes = ResourceAttributes::new();
+    let mut sensitive_attributes = BTreeSet::new();
 
     for (key, value) in config.iter() {
         let key = key
@@ -97,10 +171,14 @@ fn validate_config(
             bail!("Computed attribute `{key}` cannot be set in resource configuration.");
         }
 
+        let sensitive = attribute_schema.sensitive || contains_sensitive_value(value, heap)?;
         let value = value.to_json_value().map_err(|_| {
             anyhow!("Resource configuration attribute `{key}` is not JSON-compatible.")
         })?;
         validate_attribute_type(&value, &attribute_schema.attribute_type, key)?;
+        if sensitive {
+            sensitive_attributes.insert(key.to_owned());
+        }
         attributes.insert(key.to_owned(), value);
     }
 
@@ -110,7 +188,32 @@ fn validate_config(
         }
     }
 
-    Ok(attributes)
+    Ok((attributes, sensitive_attributes))
+}
+
+fn contains_sensitive_value<'v>(value: Value<'v>, heap: Heap<'v>) -> anyhow::Result<bool> {
+    if SensitiveString::from_value(value).is_some() {
+        return Ok(true);
+    }
+
+    if let Some(dict) = DictRef::from_value(value) {
+        for (key, value) in dict.iter() {
+            if contains_sensitive_value(key, heap)? || contains_sensitive_value(value, heap)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+
+    if matches!(value.get_type(), "list" | "tuple") {
+        for item in value.iterate(heap).map_err(|error| anyhow!("{error}"))? {
+            if contains_sensitive_value(item, heap)? {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 fn validate_attribute_type(
@@ -172,6 +275,7 @@ fn attribute_type_name(attribute_type: &AttributeType) -> &'static str {
     }
 }
 
+#[derive(Debug)]
 pub struct StarlarkEngine {
     globals: Globals,
     root: PathBuf,
@@ -210,13 +314,14 @@ impl StarlarkEngine {
     }
 
     pub fn parse(&self) -> Result<FrozenModule> {
-        self.parse_file("strata.star")
+        self.parse_file("main.strata")
     }
 
     pub fn parse_file(&self, path: impl AsRef<Path>) -> Result<FrozenModule> {
         let root = fs::canonicalize(&self.root)
             .with_context(|| format!("failed to resolve project root `{}`", self.root.display()))?;
         let entry = resolve_path(&root, path.as_ref())?;
+        self.resources.borrow_mut().clear();
         let context = ProviderContext {
             providers: &self.providers,
             resources: &self.resources,
@@ -384,7 +489,7 @@ mod tests {
         providers: BTreeMap<String, ProviderSchema>,
     ) -> anyhow::Result<Vec<ResourceDefinition>> {
         let project = TestProject::new();
-        project.write("strata.star", source);
+        project.write("main.strata", source);
         let engine = StarlarkEngine::with_root_and_providers(&project.0, providers);
         engine.parse()?;
         Ok(engine.resource_definitions())
@@ -400,7 +505,7 @@ mod tests {
     fn loads_nested_modules_relative_to_project_root() {
         let project = TestProject::new();
         project.write(
-            "strata.star",
+            "main.strata",
             "load('pkg/main.star', 'message')\nresult = message + '!'\n",
         );
         project.write("pkg/main.star", "load('lib/values.star', 'message')\n");
@@ -413,8 +518,8 @@ mod tests {
     #[test]
     fn reports_cyclic_module_loads() {
         let project = TestProject::new();
-        project.write("strata.star", "load('other.star', 'value')\n");
-        project.write("other.star", "load('strata.star', 'value')\n");
+        project.write("main.strata", "load('other.star', 'value')\n");
+        project.write("other.star", "load('main.strata', 'value')\n");
 
         let error = StarlarkEngine::with_root(&project.0)
             .parse()
@@ -426,7 +531,7 @@ mod tests {
     #[test]
     fn rejects_module_paths_outside_project_root() {
         let project = TestProject::new();
-        project.write("strata.star", "load('../outside.star', 'value')\n");
+        project.write("main.strata", "load('../outside.star', 'value')\n");
 
         let error = StarlarkEngine::with_root(&project.0)
             .parse()
@@ -465,12 +570,14 @@ mod tests {
         );
         assert_eq!(
             definitions[0].attributes,
-            serde_json::from_value(serde_json::json!({
+            serde_json::json!({
                 "name": "demo-bucket",
                 "enabled": true,
                 "secret": "usable"
-            }))
+            })
+            .as_object()
             .unwrap()
+            .clone()
         );
     }
 
@@ -580,5 +687,180 @@ resource("bucket", "demo", {})
         .unwrap_err();
 
         assert!(format!("{error:#}").contains("Duplicate resource address `bucket.demo`"));
+    }
+
+    #[test]
+    fn env_reads_values_from_process_environment() {
+        let project = TestProject::new();
+        let expected = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        project.write(
+            "main.strata",
+            r#"configured_value = env("CARGO_MANIFEST_DIR")"#,
+        );
+
+        let module = StarlarkEngine::with_root(&project.0).parse().unwrap();
+
+        assert!(
+            module
+                .get("configured_value")
+                .unwrap()
+                .unpack_str()
+                .is_some_and(|value| value == expected)
+        );
+    }
+
+    #[test]
+    fn env_reports_missing_variables() {
+        let project = TestProject::new();
+        let name = format!("STRATA_MISSING_ENV_{}", std::process::id());
+        assert!(std::env::var_os(&name).is_none());
+        project.write(
+            "main.strata",
+            &format!(
+                "configured_value = env({})",
+                serde_json::to_string(&name).unwrap()
+            ),
+        );
+
+        let error = StarlarkEngine::with_root(&project.0).parse().unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains(&name));
+        assert!(message.contains("is not set"));
+    }
+
+    #[test]
+    fn secret_values_remain_sensitive_through_copy_and_concatenation() {
+        let expected = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let schema = provider_schema(
+            "bucket",
+            serde_json::json!({
+                "password": {"type": "string"},
+                "copied": {"type": "string"},
+                "combined": {"type": "string"},
+                "ordinary": {"type": "string"},
+                "schema_secret": {"type": "string", "sensitive": true},
+                "nested": {}
+            }),
+        );
+        let definitions = evaluate_resource(
+            r#"
+password = secret("CARGO_MANIFEST_DIR")
+copied = password
+combined = "prefix-" + password
+resource("bucket", "demo", {
+    "password": password,
+    "copied": copied,
+    "combined": combined,
+    "ordinary": env("CARGO_MANIFEST_DIR"),
+    "schema_secret": env("CARGO_MANIFEST_DIR"),
+    "nested": {"items": [password]},
+})
+"#,
+            BTreeMap::from([("storage".to_owned(), schema)]),
+        )
+        .unwrap();
+        let definition = &definitions[0];
+
+        assert!(definition.attributes["password"].as_str() == Some(expected.as_str()));
+        assert!(definition.attributes["copied"].as_str() == Some(expected.as_str()));
+        assert!(
+            definition.attributes["combined"].as_str()
+                == Some(format!("prefix-{expected}").as_str())
+        );
+        assert!(definition.attributes["ordinary"].as_str() == Some(expected.as_str()));
+        assert!(definition.attributes["schema_secret"].as_str() == Some(expected.as_str()));
+        assert!(definition.attributes["nested"]["items"][0].as_str() == Some(expected.as_str()));
+        assert!(
+            ["password", "copied", "combined", "nested", "schema_secret"]
+                .iter()
+                .all(|name| definition.sensitive_attributes.contains(*name))
+        );
+        assert!(!definition.sensitive_attributes.contains("ordinary"));
+    }
+
+    #[test]
+    fn secret_reports_missing_variables_without_exposing_values() {
+        let name = format!("STRATA_MISSING_SECRET_{}", std::process::id());
+        assert!(std::env::var_os(&name).is_none());
+        let project = TestProject::new();
+        project.write(
+            "main.strata",
+            &format!(
+                "configured_value = secret({})",
+                serde_json::to_string(&name).unwrap()
+            ),
+        );
+
+        let error = StarlarkEngine::with_root(&project.0).parse().unwrap_err();
+        let message = format!("{error:#}");
+
+        assert!(message.contains(&name));
+        assert!(message.contains("is not set"));
+    }
+
+    #[test]
+    fn secret_values_are_redacted_from_configuration_errors() {
+        let expected = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let schema = provider_schema("bucket", serde_json::json!({"value": {"type": "number"}}));
+        let project = TestProject::new();
+        project.write(
+            "main.strata",
+            r#"resource("bucket", "demo", {"value": secret("CARGO_MANIFEST_DIR")})"#,
+        );
+        let engine = StarlarkEngine::with_root_and_providers(
+            &project.0,
+            BTreeMap::from([("storage".to_owned(), schema)]),
+        );
+
+        let error = engine.parse().unwrap_err();
+        let message = format!("{error:#}");
+
+        assert!(message.contains("must be of type number"));
+        assert!(
+            !message.contains(&expected),
+            "configuration error exposed a sensitive value"
+        );
+    }
+
+    #[test]
+    fn env_rejects_empty_and_invalid_variable_names() {
+        for name in ["", "9INVALID", "NOT=VALID", "HAS SPACE"] {
+            let project = TestProject::new();
+            project.write(
+                "main.strata",
+                &format!(
+                    "configured_value = env({})",
+                    serde_json::to_string(name).unwrap()
+                ),
+            );
+
+            let error = StarlarkEngine::with_root(&project.0).parse().unwrap_err();
+            assert!(format!("{error:#}").contains("Invalid environment variable name"));
+        }
+    }
+
+    #[test]
+    fn env_values_are_not_included_in_configuration_errors() {
+        let project = TestProject::new();
+        let expected_value = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let schema = provider_schema("bucket", serde_json::json!({"value": {"type": "number"}}));
+        let engine = StarlarkEngine::with_root_and_providers(
+            &project.0,
+            BTreeMap::from([("storage".to_owned(), schema)]),
+        );
+        project.write(
+            "main.strata",
+            r#"resource("bucket", "demo", {"value": env("CARGO_MANIFEST_DIR")})"#,
+        );
+
+        let error = engine.parse().unwrap_err();
+        let message = format!("{error:#}");
+
+        assert!(message.contains("must be of type number"));
+        assert!(
+            !message.contains(&expected_value),
+            "configuration error exposed an environment value"
+        );
     }
 }

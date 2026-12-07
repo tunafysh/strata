@@ -1,3 +1,4 @@
 **/target
 test
+/.env
 **/node_modules

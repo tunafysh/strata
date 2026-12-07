@@ -1,7 +1,7 @@
 {
   "name": "strata",
-  "displayName": "Strata Extension",
-  "description": "Linting and code formatting for Strata's custom Starlark dialect and other tools",
+  "displayName": "Strata",
+  "description": "Language support for Strata, including syntax highlighting, linting, and code formatting.",
   "version": "0.0.1",
   "engines": {
     "vscode": "^1.146.0"
@@ -24,6 +24,13 @@
       {
         "command": "strata.helloWorld",
         "title": "Hello World"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "strata",
+        "scopeName": "source.strata",
+        "path": "./syntaxes/strata.tmLanguage.json"
       }
     ]
   },
@@ -56,12 +63,5 @@
   "overrides": {
     "diff": "^8.0.4",
     "serialize-javascript": "^7.0.6"
-  },
-  "grammars": [
-    {
-      "language": "strata",
-      "scopeName": "source.strata",
-      "path": "./syntaxes/strata.tmLanguage.json"
-    }
-  ]
+  }
 }

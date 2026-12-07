@@ -1,3 +1,5 @@
+use std::{collections::BTreeSet, fmt};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -12,18 +14,71 @@ pub struct ResourceId(pub String);
 #[serde(transparent)]
 pub struct ResourceType(pub String);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceDefinition {
     pub address: ResourceId,
     pub resource_type: ResourceType,
     pub attributes: ResourceAttributes,
+    /// Marks attributes for redaction; serialized values remain unencrypted.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub sensitive_attributes: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceState {
     pub address: ResourceId,
     pub resource_type: ResourceType,
     pub attributes: ResourceAttributes,
+    /// Marks attributes for redaction; serialized values remain unencrypted.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub sensitive_attributes: BTreeSet<String>,
+}
+
+impl fmt::Debug for ResourceDefinition {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResourceDefinition")
+            .field("address", &self.address)
+            .field("resource_type", &self.resource_type)
+            .field(
+                "attributes",
+                &redacted_attributes(&self.attributes, &self.sensitive_attributes),
+            )
+            .field("sensitive_attributes", &self.sensitive_attributes)
+            .finish()
+    }
+}
+
+impl fmt::Debug for ResourceState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResourceState")
+            .field("address", &self.address)
+            .field("resource_type", &self.resource_type)
+            .field(
+                "attributes",
+                &redacted_attributes(&self.attributes, &self.sensitive_attributes),
+            )
+            .field("sensitive_attributes", &self.sensitive_attributes)
+            .finish()
+    }
+}
+
+fn redacted_attributes(
+    attributes: &ResourceAttributes,
+    sensitive_attributes: &BTreeSet<String>,
+) -> ResourceAttributes {
+    attributes
+        .iter()
+        .map(|(name, value)| {
+            let value = if sensitive_attributes.contains(name) {
+                Value::String("(sensitive value)".to_owned())
+            } else {
+                value.clone()
+            };
+            (name.clone(), value)
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +141,7 @@ mod tests {
                 "metadata": { "owner": "test" }
             }))
             .unwrap(),
+            sensitive_attributes: BTreeSet::new(),
         }
     }
 
@@ -110,6 +166,7 @@ mod tests {
                 address: ResourceId("file.example".to_owned()),
                 resource_type: ResourceType("local_file".to_owned()),
                 attributes: definition().attributes.clone(),
+                sensitive_attributes: BTreeSet::new(),
             },
             desired: definition(),
         };
@@ -136,6 +193,47 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<OperationError>(error_json).unwrap(),
             error
+        );
+    }
+
+    #[test]
+    fn sensitive_attributes_round_trip_and_debug_redacts_values() {
+        let definition = ResourceDefinition {
+            sensitive_attributes: BTreeSet::from(["password".to_owned()]),
+            attributes: serde_json::from_value(json!({
+                "username": "alice",
+                "password": "do-not-print"
+            }))
+            .unwrap(),
+            ..definition()
+        };
+        let serialized = serde_json::to_value(&definition).unwrap();
+        assert!(serialized["attributes"]["password"] == "do-not-print");
+        assert_eq!(
+            serde_json::from_value::<ResourceDefinition>(serialized).unwrap(),
+            definition
+        );
+
+        let debug = format!("{definition:?}");
+        assert!(debug.contains("username"));
+        assert!(debug.contains("(sensitive value)"));
+        assert!(!debug.contains("do-not-print"));
+    }
+
+    #[test]
+    fn definitions_without_sensitivity_metadata_remain_compatible() {
+        let value = json!({
+            "address": "file.example",
+            "resource_type": "local_file",
+            "attributes": {"filename": "hello.txt"}
+        });
+        let definition: ResourceDefinition = serde_json::from_value(value).unwrap();
+        assert!(definition.sensitive_attributes.is_empty());
+        assert!(
+            serde_json::to_value(definition)
+                .unwrap()
+                .get("sensitive_attributes")
+                .is_none()
         );
     }
 }

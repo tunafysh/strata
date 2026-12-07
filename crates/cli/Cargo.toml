@@ -3,6 +3,10 @@ name = "strata-cli"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "strata"
+path = "src/main.rs"
+
 [dependencies]
 anyhow.workspace = true
 tracing.workspace = true
@@ -10,8 +14,13 @@ thiserror.workspace = true
 strata-engine = { path = "../engine" }
 clap = { version = "4.6.10", features = ["derive"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-tokio.workspace = true
 clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }
 clap_complete = "4.6.12"
-dirs = "7.0.0"
+dirs.workspace = true
 owo-colors = { version = "4", features = ["supports-colors"] }
+miette = { version = "7.6.0", features = ["fancy"] }
+dotenvy = "0.15.7"
+
+[dev-dependencies]
+serde_json.workspace = true
+strata-core = { path = "../core" }
