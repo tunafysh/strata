@@ -217,6 +217,7 @@ mod tests {
             resource_type: ResourceType("local_file".to_owned()),
             attributes: serde_json::from_value(attributes).unwrap(),
             sensitive_attributes: BTreeSet::new(),
+            provider_metadata: Default::default(),
         }
     }
 

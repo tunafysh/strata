@@ -16,6 +16,9 @@ use strata_core::{
 };
 use strata_planner::{Plan, PlannedResourceChange, Planner, PlannerOperations};
 use strata_provider_runtime::{ProviderInstance, ProviderRuntime};
+use strata_provider_terraform::{
+    ProviderInstance as TerraformProviderInstance, discovery::discover_providers,
+};
 use thiserror::Error;
 use tracing::instrument;
 
@@ -67,6 +70,26 @@ impl ProviderOperations for ProviderInstance {
         input: OperationInput,
     ) -> Result<OperationOutput> {
         ProviderInstance::execute(self, operation, input)
+    }
+}
+
+impl ProviderOperations for TerraformProviderInstance {
+    fn execute(
+        &mut self,
+        operation: ResourceOperation,
+        input: OperationInput,
+    ) -> Result<OperationOutput> {
+        let sensitive_values = sensitive_values_from_input(&input);
+        let result = TerraformProviderInstance::execute(self, operation, input);
+        for diagnostic in self.take_diagnostics() {
+            let diagnostic = redact_sensitive_values(&diagnostic, &sensitive_values);
+            tracing::warn!(
+                provider = %self.installation().source,
+                diagnostic = %diagnostic,
+                "Terraform provider warning"
+            );
+        }
+        result
     }
 }
 
@@ -524,63 +547,181 @@ fn detect_providers(
     root: &Path,
 ) -> Result<(Option<ProviderRuntime>, BTreeMap<String, InstalledProvider>)> {
     let providers_dir = root.join(".strata/providers");
-    if !providers_dir.exists() {
-        return Ok((None, BTreeMap::new()));
-    }
-    if !providers_dir.is_dir() {
+    if providers_dir.exists() && !providers_dir.is_dir() {
         bail!(
             "provider installation path `{}` is not a directory",
             providers_dir.display()
         );
     }
 
-    let mut provider_dirs = fs::read_dir(&providers_dir)
-        .with_context(|| format!("failed to read `{}`", providers_dir.display()))?
-        .map(|entry| {
-            entry.map(|entry| entry.path()).with_context(|| {
-                format!("failed to read an entry in `{}`", providers_dir.display())
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    provider_dirs.retain(|path| path.is_dir());
-    provider_dirs.sort();
-
-    if provider_dirs.is_empty() {
-        return Ok((None, BTreeMap::new()));
-    }
-
-    let runtime = ProviderRuntime::new().context("failed to initialize provider runtime")?;
     let mut providers = BTreeMap::new();
+    let mut provider_runtime = None;
+    if providers_dir.is_dir() {
+        let mut provider_dirs = fs::read_dir(&providers_dir)
+            .with_context(|| format!("failed to read `{}`", providers_dir.display()))?
+            .map(|entry| {
+                entry.map(|entry| entry.path()).with_context(|| {
+                    format!("failed to read an entry in `{}`", providers_dir.display())
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        provider_dirs.retain(|path| path.is_dir());
+        provider_dirs.sort();
 
-    for provider_dir in provider_dirs {
-        let provider = Provider::from_dir(&provider_dir, root).with_context(|| {
-            format!("failed to load provider from `{}`", provider_dir.display())
-        })?;
-        let provider_name = provider.manifest.name.clone();
-        let mut instance = runtime
-            .instantiate(provider)
-            .with_context(|| format!("failed to instantiate provider `{provider_name}`"))?;
-        let schema_json = instance
-            .get_schema()
-            .with_context(|| format!("failed to get schema from provider `{provider_name}`"))?;
-        let schema = serde_json::from_str(&schema_json)
-            .with_context(|| format!("provider `{provider_name}` returned an invalid schema"))?;
+        if !provider_dirs.is_empty() {
+            let runtime =
+                ProviderRuntime::new().context("failed to initialize provider runtime")?;
+            for provider_dir in provider_dirs {
+                let provider = Provider::from_dir(&provider_dir, root).with_context(|| {
+                    format!("failed to load provider from `{}`", provider_dir.display())
+                })?;
+                let provider_name = provider.manifest.name.clone();
+                let mut instance = runtime
+                    .instantiate(provider)
+                    .with_context(|| format!("failed to instantiate provider `{provider_name}`"))?;
+                let schema_json = instance.get_schema().with_context(|| {
+                    format!("failed to get schema from provider `{provider_name}`")
+                })?;
+                let schema = serde_json::from_str(&schema_json).with_context(|| {
+                    format!("provider `{provider_name}` returned an invalid schema")
+                })?;
 
-        if providers
-            .insert(
-                provider_name.clone(),
-                InstalledProvider {
-                    schema,
-                    instance: Box::new(instance),
-                },
-            )
-            .is_some()
-        {
-            bail!("multiple installed providers have the name `{provider_name}`");
+                if providers
+                    .insert(
+                        provider_name.clone(),
+                        InstalledProvider {
+                            schema,
+                            instance: Box::new(instance),
+                        },
+                    )
+                    .is_some()
+                {
+                    bail!("multiple installed providers have the name `{provider_name}`");
+                }
+            }
+            provider_runtime = Some(runtime);
         }
     }
 
-    Ok((Some(runtime), providers))
+    let mut terraform_roots = vec![
+        root.join(".terraform/providers"),
+        root.join(".strata/terraform-providers"),
+    ];
+    if let Some(paths) = std::env::var_os("STRATA_TERRAFORM_PROVIDER_DIRS") {
+        terraform_roots.extend(std::env::split_paths(&paths));
+    }
+    let terraform_configs = match std::env::var("STRATA_TERRAFORM_PROVIDER_CONFIGS") {
+        Ok(contents) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&contents)
+            .context("STRATA_TERRAFORM_PROVIDER_CONFIGS must be a JSON object keyed by provider source or name")?,
+        Err(std::env::VarError::NotPresent) => serde_json::Map::new(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("STRATA_TERRAFORM_PROVIDER_CONFIGS is not valid Unicode")
+        }
+    };
+    let mut used_terraform_configs = std::collections::BTreeSet::new();
+    let mut seen_executables = std::collections::BTreeSet::new();
+    for terraform_root in terraform_roots {
+        if !terraform_root.exists() {
+            continue;
+        }
+        for installation in discover_providers(&terraform_root).with_context(|| {
+            format!(
+                "failed to discover Terraform providers in `{}`",
+                terraform_root.display()
+            )
+        })? {
+            let executable = fs::canonicalize(&installation.executable).with_context(|| {
+                format!(
+                    "failed to resolve Terraform provider `{}`",
+                    installation.executable.display()
+                )
+            })?;
+            if !seen_executables.insert(executable) {
+                continue;
+            }
+            let source_config = terraform_configs.get(&installation.source);
+            let name_config = terraform_configs.get(&installation.name);
+            if installation.source != installation.name
+                && source_config.is_some()
+                && name_config.is_some()
+            {
+                bail!(
+                    "Terraform provider `{}` has configuration entries for both its source and name",
+                    installation.source
+                );
+            }
+            let (config_key, provider_config) = match source_config.or(name_config) {
+                Some(config) => {
+                    if !config.is_object() {
+                        bail!(
+                            "Terraform provider configuration for `{}` must be a JSON object",
+                            installation.source
+                        );
+                    }
+                    let key = if source_config.is_some() {
+                        installation.source.as_str()
+                    } else {
+                        installation.name.as_str()
+                    };
+                    (Some(key.to_owned()), config.clone())
+                }
+                None => (None, serde_json::json!({})),
+            };
+            if let Some(config_key) = config_key {
+                used_terraform_configs.insert(config_key);
+            }
+            let mut instance = TerraformProviderInstance::launch_with_config(
+                installation.clone(),
+                provider_config,
+            )
+            .with_context(|| {
+                format!(
+                    "failed to launch Terraform provider `{}`",
+                    installation.source
+                )
+            })?;
+            let startup_diagnostics = instance.take_diagnostics();
+            if !startup_diagnostics.is_empty() {
+                tracing::warn!(
+                    provider = %installation.source,
+                    diagnostic_count = startup_diagnostics.len(),
+                    "Terraform provider returned startup warnings"
+                );
+            }
+            let schema = instance.schema().clone();
+            let provider_key = format!(
+                "terraform:{}@{}",
+                installation.source,
+                if installation.version.is_empty() {
+                    "unknown"
+                } else {
+                    &installation.version
+                }
+            );
+            if providers
+                .insert(
+                    provider_key.clone(),
+                    InstalledProvider {
+                        schema,
+                        instance: Box::new(instance),
+                    },
+                )
+                .is_some()
+            {
+                bail!("multiple installed providers have the identity `{provider_key}`");
+            }
+        }
+    }
+    if let Some(unused_config) = terraform_configs
+        .keys()
+        .find(|key| !used_terraform_configs.contains(*key))
+    {
+        bail!(
+            "Terraform provider configuration has no matching installed provider `{unused_config}`"
+        );
+    }
+
+    Ok((provider_runtime, providers))
 }
 
 fn provider_for_type(
@@ -845,6 +986,7 @@ mod tests {
                         resource_type: definition.resource_type,
                         attributes,
                         sensitive_attributes: definition.sensitive_attributes,
+                        provider_metadata: Default::default(),
                     }))
                 }
                 (ResourceOperation::Update, OperationInput::Update { desired, .. }) => {
@@ -855,6 +997,7 @@ mod tests {
                         resource_type: desired.resource_type,
                         attributes,
                         sensitive_attributes: desired.sensitive_attributes,
+                        provider_metadata: Default::default(),
                     }))
                 }
                 (ResourceOperation::Delete, OperationInput::Delete { .. }) => {
@@ -921,6 +1064,7 @@ mod tests {
             resource_type: ResourceType("thing".to_owned()),
             attributes: serde_json::from_value(serde_json::json!({"value": value})).unwrap(),
             sensitive_attributes: Default::default(),
+            provider_metadata: Default::default(),
         }
     }
 

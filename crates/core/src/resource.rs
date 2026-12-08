@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -32,6 +35,9 @@ pub struct ResourceState {
     /// Marks attributes for redaction; serialized values remain unencrypted.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub sensitive_attributes: BTreeSet<String>,
+    /// Opaque provider-owned state, kept outside user-visible resource attributes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_metadata: BTreeMap<String, Value>,
 }
 
 impl fmt::Debug for ResourceDefinition {
@@ -60,6 +66,10 @@ impl fmt::Debug for ResourceState {
                 &redacted_attributes(&self.attributes, &self.sensitive_attributes),
             )
             .field("sensitive_attributes", &self.sensitive_attributes)
+            .field(
+                "provider_metadata_keys",
+                &self.provider_metadata.keys().collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -167,6 +177,7 @@ mod tests {
                 resource_type: ResourceType("local_file".to_owned()),
                 attributes: definition().attributes.clone(),
                 sensitive_attributes: BTreeSet::new(),
+                provider_metadata: BTreeMap::new(),
             },
             desired: definition(),
         };
@@ -218,6 +229,29 @@ mod tests {
         assert!(debug.contains("username"));
         assert!(debug.contains("(sensitive value)"));
         assert!(!debug.contains("do-not-print"));
+    }
+
+    #[test]
+    fn provider_metadata_round_trips_without_appearing_in_debug_output() {
+        let secret = "provider-private-test-value";
+        let state = ResourceState {
+            provider_metadata: BTreeMap::from([(
+                "terraform".to_owned(),
+                serde_json::json!({"private": secret, "schema_version": 2}),
+            )]),
+            ..ResourceState {
+                address: ResourceId("file.example".to_owned()),
+                resource_type: ResourceType("local_file".to_owned()),
+                attributes: definition().attributes,
+                sensitive_attributes: BTreeSet::new(),
+                provider_metadata: BTreeMap::new(),
+            }
+        };
+        let serialized = serde_json::to_value(&state).unwrap();
+        let restored: ResourceState = serde_json::from_value(serialized).unwrap();
+
+        assert_eq!(restored, state);
+        assert!(!format!("{state:?}").contains(secret));
     }
 
     #[test]

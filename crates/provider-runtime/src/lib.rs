@@ -118,6 +118,7 @@ impl ProviderInstance {
             resource_type,
             attributes,
             sensitive_attributes: Default::default(),
+            provider_metadata: Default::default(),
         }))
     }
 
@@ -211,6 +212,7 @@ fn from_wit_state(
         resource_type,
         attributes,
         sensitive_attributes: Default::default(),
+        provider_metadata: Default::default(),
     })
 }
 
