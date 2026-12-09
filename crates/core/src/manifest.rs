@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{fs, path::Path, str::FromStr};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -15,11 +15,43 @@ pub struct Capabilities {
     pub process: bool,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ProviderAddress {
+    pub name: String,
+    pub author: String,
+    pub registry: String,
+}
+
+impl FromStr for ProviderAddress {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let parts: Vec<&str> = value.split('/').collect();
+
+        if parts.len() != 3 {
+            bail!("Invalid provider address: {value}");
+        }
+
+        Ok(Self {
+            registry: parts[0].to_owned(),
+            author: parts[1].to_owned(),
+            name: parts[2].to_owned(),
+        })
+    }
+}
+
+impl std::fmt::Display for ProviderAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}/{}", self.registry, self.author, self.name)
+    }
+}
+
 // Sana alkış yok, anca finger snap
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
-    pub name: String,
+    #[serde(flatten)]
+    pub address: ProviderAddress,
     pub version: String,
     pub api_version: String,
     pub description: Option<String>,
@@ -35,7 +67,7 @@ impl Manifest {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.name.trim().is_empty() {
+        if self.address.name.trim().is_empty() {
             bail!("provider name cannot be empty");
         }
 
@@ -52,7 +84,7 @@ impl Manifest {
 
     pub fn reference(&self) -> ProviderReference {
         ProviderReference {
-            name: self.name.clone(),
+            address: self.address.clone(),
             version: self.version.clone(),
         }
     }
@@ -65,7 +97,11 @@ mod tests {
     #[test]
     fn provider_reference_uses_manifest_name_and_version() {
         let manifest = Manifest {
-            name: "example".to_owned(),
+            address: ProviderAddress {
+                name: "test".to_owned(),
+                author: "example".to_owned(),
+                registry: "registry.example.com".to_owned()
+            },
             version: "1.2.3".to_owned(),
             api_version: "0.1.0".to_owned(),
             description: None,
@@ -80,7 +116,11 @@ mod tests {
         assert_eq!(
             manifest.reference(),
             ProviderReference {
-                name: "example".to_owned(),
+                address: ProviderAddress {
+                    name: "test".to_owned(),
+                    author: "example".to_owned(),
+                    registry: "registry.example.com".to_owned()
+                },
                 version: "1.2.3".to_owned(),
             }
         );

@@ -119,6 +119,7 @@ pub fn translate_schema(schema: &Schema) -> Result<ResourceSchema> {
                 required: false,
                 computed: block.computed,
                 sensitive: nested_sensitive,
+                requires_replace: false,
                 description: (!block.description.is_empty()).then(|| block.description.clone()),
                 metadata,
             },
@@ -222,6 +223,7 @@ fn translate_attribute(attribute: &schema::Attribute) -> Result<AttributeSchema>
         required: attribute.required,
         computed: attribute.computed,
         sensitive: attribute.sensitive || nested_sensitive,
+        requires_replace: false,
         description: (!attribute.description.is_empty()).then(|| attribute.description.clone()),
         metadata,
     })

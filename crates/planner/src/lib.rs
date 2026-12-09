@@ -15,6 +15,8 @@ pub enum PlannerOperations {
     Create,
     #[strum(serialize = "~")]
     Update,
+    #[strum(serialize = "-/+")]
+    Replace,
     #[strum(serialize = "-")]
     Delete,
     #[strum(serialize = "")]
@@ -207,6 +209,7 @@ mod tests {
             address: ResourceId(address.to_owned()),
             resource_type: ResourceType("local_file".to_owned()),
             attributes: serde_json::from_value(attributes).unwrap(),
+            depends_on: Vec::new(),
             sensitive_attributes: BTreeSet::new(),
         }
     }

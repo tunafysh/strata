@@ -14,3 +14,4 @@ strata-config = { path = "../config" }
 strata-provider-runtime = { path = "../provider-runtime" }
 strata-provider-terraform = { path = "../provider-terraform" }
 strata-planner = { path = "../planner" }
+tokio.workspace = true

@@ -2,8 +2,10 @@ use anyhow::{Context, Result, bail};
 
 pub const GO_PLUGIN_VERSION: u32 = 1;
 pub const PROVIDER_PROTOCOL_VERSION: u32 = 6;
+pub const LEGACY_PROVIDER_PROTOCOL_VERSION: u32 = 5;
 pub const MAGIC_COOKIE_KEY: &str = "TF_PLUGIN_MAGIC_COOKIE";
-pub const MAGIC_COOKIE_VALUE: &str = "d602bf8f470bc67ca7faa0386276bbdd";
+pub const MAGIC_COOKIE_VALUE: &str =
+    "d602bf8f470bc67ca7faa0386276bbdd4330efaf76d1a219cb4d6991ca9872b2";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handshake {
@@ -45,10 +47,14 @@ impl Handshake {
                 GO_PLUGIN_VERSION
             );
         }
-        if handshake.protocol_version != PROVIDER_PROTOCOL_VERSION {
+        if !matches!(
+            handshake.protocol_version,
+            LEGACY_PROVIDER_PROTOCOL_VERSION | PROVIDER_PROTOCOL_VERSION
+        ) {
             bail!(
-                "unsupported Terraform provider protocol version {}; Strata supports {}",
+                "unsupported Terraform provider protocol version {}; Strata supports {} and {}",
                 handshake.protocol_version,
+                LEGACY_PROVIDER_PROTOCOL_VERSION,
                 PROVIDER_PROTOCOL_VERSION
             );
         }
@@ -86,10 +92,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_protocol_versions() {
-        let error = Handshake::parse("1|5|tcp|127.0.0.1:1234|grpc|").unwrap_err();
+    fn accepts_legacy_protocol_v5_handshake() {
+        let handshake = Handshake::parse("1|5|tcp|127.0.0.1:1234|grpc|").unwrap();
 
-        assert!(error.to_string().contains("protocol version 5"));
+        assert_eq!(handshake.protocol_version, 5);
+    }
+
+    #[test]
+    fn rejects_unsupported_protocol_versions() {
+        let error = Handshake::parse("1|4|tcp|127.0.0.1:1234|grpc|").unwrap_err();
+
+        assert!(error.to_string().contains("protocol version 4"));
     }
 
     #[test]

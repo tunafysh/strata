@@ -6,11 +6,11 @@ use std::{
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::Manifest;
+use crate::manifest::{Manifest, ProviderAddress};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderReference {
-    pub name: String,
+    pub address: ProviderAddress,
     pub version: String,
 }
 

@@ -5,12 +5,12 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use strata_core::manifest::ProviderAddress;
 use tracing::warn;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerraformProviderInstallation {
-    pub name: String,
-    pub source: String,
+    pub address: ProviderAddress,
     pub version: String,
     pub platform: String,
     pub executable: PathBuf,
@@ -19,8 +19,7 @@ pub struct TerraformProviderInstallation {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ProviderManifest {
-    name: String,
-    source: String,
+    address: ProviderAddress, 
     version: String,
     platform: String,
     executable: String,
@@ -50,13 +49,13 @@ pub fn discover_providers(root: impl AsRef<Path>) -> Result<Vec<TerraformProvide
     }
     installations.sort_by(|left, right| {
         (
-            &left.source,
+            &left.address.author,
             &left.version,
             &left.platform,
             &left.executable,
         )
             .cmp(&(
-                &right.source,
+                &right.address.author,
                 &right.version,
                 &right.platform,
                 &right.executable,
@@ -126,10 +125,23 @@ fn identify_installation(
         return Ok(None);
     }
 
-    let inferred_name = if standard_layout {
-        components[components.len() - 3].to_owned()
+    let inferred_address = if standard_layout {
+        let registry = components[components.len() - 5];
+        let author = components[components.len() - 4];
+        let name = components[components.len() - 3];
+
+        format!("{registry}/{author}/{name}")
+            .parse::<ProviderAddress>()?
     } else {
-        infer_name(filename).unwrap_or_else(|| "unknown".to_owned())
+        let Some(name) = infer_name(filename) else {
+            return Ok(None);
+        };
+
+        ProviderAddress {
+            registry: "unknown".to_owned(),
+            author: "unknown".to_owned(),
+            name,
+        }
     };
     let inferred_version = if standard_layout {
         components[components.len() - 2].to_owned()
@@ -137,16 +149,12 @@ fn identify_installation(
         infer_version(filename).unwrap_or_default()
     };
     let inferred_platform = components.last().copied().unwrap_or_default().to_owned();
-    let inferred_source = if standard_layout {
-        let source_parts = &components[components.len() - 5..components.len() - 2];
-        source_parts.join("/")
-    } else {
-        inferred_name.clone()
-    };
     let manifest = manifest.unwrap_or_default();
-
-    let name = nonempty(&manifest.name).unwrap_or(inferred_name);
-    let source = nonempty(&manifest.source).unwrap_or(inferred_source);
+    let address = if manifest.address.name.is_empty() {
+        inferred_address
+    } else {
+        manifest.address
+    };
     let version = nonempty(&manifest.version).unwrap_or(inferred_version);
     let platform = nonempty(&manifest.platform).unwrap_or(inferred_platform);
     if !manifest.executable.is_empty() {
@@ -165,8 +173,7 @@ fn identify_installation(
     }
 
     Ok(Some(TerraformProviderInstallation {
-        name,
-        source,
+        address,
         version,
         platform,
         executable: executable.to_path_buf(),
@@ -219,7 +226,7 @@ fn is_executable(_path: &Path) -> Result<bool> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{fs, os::unix::fs::PermissionsExt, str::FromStr};
 
     use super::*;
 
@@ -236,8 +243,7 @@ mod tests {
         let providers = discover_providers(directory.path()).unwrap();
 
         assert_eq!(providers.len(), 1);
-        assert_eq!(providers[0].name, "local");
-        assert_eq!(providers[0].source, "registry.terraform.io/hashicorp/local");
+        assert_eq!(providers[0].address, ProviderAddress::from_str("registry.terraform.io/hashicorp/local").unwrap());
         assert_eq!(providers[0].version, "2.5.0");
     }
 
@@ -250,7 +256,8 @@ mod tests {
         fs::write(
             directory.path().join("manifest.toml"),
             r#"name = "custom"
-source = "example/custom"
+author = "example"
+registry = "test"
 version = "1.2.3"
 platform = "linux_amd64"
 executable = "custom-provider"
@@ -261,7 +268,7 @@ executable = "custom-provider"
         let providers = discover_providers(directory.path()).unwrap();
 
         assert_eq!(providers.len(), 1);
-        assert_eq!(providers[0].name, "custom");
+        assert_eq!(providers[0].address, "test/example/custom".parse().unwrap());
         assert_eq!(providers[0].version, "1.2.3");
     }
 

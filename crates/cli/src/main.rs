@@ -1,14 +1,17 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use clap_verbosity_flag::{OffLevel, Verbosity, WarnLevel};
+use clap_verbosity_flag::{Verbosity, WarnLevel};
+use indicatif::{ProgressBar, ProgressStyle};
 use owo_colors::OwoColorize;
 use std::{
     error::Error,
     fmt,
     io::{self, IsTerminal, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    time::Duration,
 };
 use strata_engine::{ApplyProgress, Engine};
+use strata_mcp::server;
 
 use crate::util::install_completion;
 
@@ -21,6 +24,9 @@ enum ProviderCommands {
         name: String,
         version: Option<String>,
     },
+    Delete { 
+        name: String
+    }
 }
 
 #[derive(Subcommand)]
@@ -68,13 +74,22 @@ enum Commands {
 #[clap(version)]
 struct StrataCli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
+    #[arg(long, conflicts_with = "lsp")]
+    mcp: bool,
+
+    #[arg(long, global = true, default_value = ".")]
+    project: PathBuf,
+
+    #[arg(long, conflicts_with = "mcp")]
+    lsp: bool,
     #[command(flatten)]
     verbosity: Verbosity<WarnLevel>,
 }
 
-fn main() {
-    if let Err(err) = run() {
+#[tokio::main]
+async fn main() {
+    if let Err(err) = run().await {
         let report = miette::Report::new(CliDiagnostic(err));
         eprintln!("{report:?}");
         std::process::exit(1);
@@ -99,6 +114,7 @@ impl Error for CliDiagnostic {
 impl miette::Diagnostic for CliDiagnostic {}
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use std::{
@@ -168,12 +184,12 @@ mod tests {
         let apply = StrataCli::try_parse_from(["strata", "apply", "--auto-approve"]).unwrap();
         assert!(matches!(
             apply.command,
-            Commands::Apply(ApplyArgs { auto_approve: true })
+            Some(Commands::Apply(ApplyArgs { auto_approve: true }))
         ));
         let destroy = StrataCli::try_parse_from(["strata", "destroy", "--auto-approve"]).unwrap();
         assert!(matches!(
             destroy.command,
-            Commands::Destroy(DestroyArgs { auto_approve: true })
+            Some(Commands::Destroy(DestroyArgs { auto_approve: true }))
         ));
         assert!(confirm_action("Apply changes", true).unwrap());
     }
@@ -281,7 +297,12 @@ mod tests {
         }))
         .unwrap();
         let mut engine = Engine::with_providers(BTreeMap::from([("test".to_owned(), schema)]));
-        let definitions = engine.parse_configuration().unwrap();
+        let definitions = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(engine.parse_configuration())
+            .unwrap();
         assert!(
             definitions.len() == 1
                 && definitions[0].attributes["value"] == DOTENV_SECRET_CONTENT
@@ -330,20 +351,31 @@ mod tests {
     }
 }
 
-fn run() -> Result<()> {
+async fn run() -> Result<()> {
     let args = StrataCli::parse();
     let mut command = StrataCli::command();
 
     logs::init_logging(&args.verbosity.to_string())?;
-    let project_root = std::env::current_dir().context("failed to determine project root")?;
-    load_project_dotenv(&project_root)?;
+    load_project_dotenv(&args.project)?;
+
+    if args.mcp {
+        server(Some(args.project)).await?;
+        return Ok(());
+    }
+
+    if args.lsp {
+        strata_lsp::run(args.project)?;
+        return Ok(());
+    }
 
     match args.command {
-        Commands::Completions { shell } => install_completion(&mut command, shell)?,
-        Commands::Init => Engine::new()?.init()?,
-        Commands::Plan => {
-            let mut engine = Engine::new()?;
-            let plan = engine.plan()?;
+        Some(Commands::Completions { shell }) => install_completion(&mut command, shell)?,
+        Some(Commands::Init) => Engine::from_project_root(&args.project)?.init()?,
+        Some(Commands::Plan) => {
+            let mut engine = Engine::from_project_root(&args.project)?;
+            let spinner = progress_spinner("Planning...")?;
+            let result = engine.plan().await;
+            let plan = finish_engine(&mut engine, result, &spinner).await?;
             if plan.changes.is_empty() {
                 println!("No resources to reconcile.");
             }
@@ -364,11 +396,17 @@ fn run() -> Result<()> {
                 }
             }
         }
-        Commands::Apply(args) => {
-            if confirm_action("Apply changes", args.auto_approve)? {
-                println!("Applying changes...");
-                let mut engine = Engine::new()?;
-                let summary = engine.apply_with_progress(print_progress)?;
+        Some(Commands::Apply(apply_args)) => {
+            if confirm_action("Apply changes", apply_args.auto_approve)? {
+                let mut engine = Engine::from_project_root(&args.project)?;
+                let spinner = progress_spinner("Planning...")?;
+                let result = engine
+                    .apply_with_progress_and_status(
+                        |progress| print_progress(&spinner, progress),
+                        |status| spinner.set_message(status),
+                    )
+                    .await;
+                let summary = finish_engine(&mut engine, result, &spinner).await?;
                 println!(
                     "\n{} Resources: {} created, {} updated, {} deleted.",
                     "Apply complete!".green(),
@@ -380,11 +418,17 @@ fn run() -> Result<()> {
                 println!("Apply cancelled.");
             }
         }
-        Commands::Destroy(args) => {
-            if confirm_action("Destroy all managed resources", args.auto_approve)? {
-                println!("Destroying resources...");
-                let mut engine = Engine::new()?;
-                let destroyed = engine.destroy_with_progress(print_progress)?;
+        Some(Commands::Destroy(destroy_args)) => {
+            if confirm_action("Destroy all managed resources", destroy_args.auto_approve)? {
+                let mut engine = Engine::from_project_root(&args.project)?;
+                let spinner = progress_spinner("Planning...")?;
+                let result = engine
+                    .destroy_with_progress_and_status(
+                        |progress| print_progress(&spinner, progress),
+                        |status| spinner.set_message(status),
+                    )
+                    .await;
+                let destroyed = finish_engine(&mut engine, result, &spinner).await?;
                 println!(
                     "\n{} Resources: {destroyed} destroyed.",
                     "Destroy complete!".red()
@@ -393,13 +437,124 @@ fn run() -> Result<()> {
                 println!("Destroy cancelled.");
             }
         }
-        Commands::Validate => todo!(),
-        Commands::Providers => todo!(),
-        Commands::Provider { command: _ } => todo!(),
-        Commands::State { command: _ } => todo!(),
+        Some(Commands::Providers) => {
+            let engine = Engine::from_project_root(&args.project)?;
+            let providers = engine.providers()?;
+
+            println!("{}", "Installed providers".bold());
+
+            if providers.is_empty() {
+                println!("{}", "No providers installed.".dimmed());
+                return Ok(());
+            }
+
+            let name_width = providers
+                .iter()
+                .map(|p| p.address.name.len())
+                .max()
+                .unwrap_or(4)
+                .max(4);
+
+            let version_width = providers
+                .iter()
+                .map(|p| p.version.len())
+                .max()
+                .unwrap_or(7)
+                .max(7);
+
+            println!(
+                "\n{:<name_width$}  {:<version_width$}  {}",
+                "NAME".bold(),
+                "VERSION".bold(),
+                "SOURCE".bold(),
+            );
+
+            for provider in &providers {
+                println!(
+                    "{:<name_width$}  {:<version_width$}  {}",
+                    provider.address.name.cyan(),
+                    provider.version,
+                    provider.address.to_string().dimmed(),
+                );
+            }
+
+            println!(
+                "\n{}",
+                format!("{} providers installed", providers.len()).dimmed()
+            );
+        }
+        Some(Commands::Validate) => {
+            let mut engine = Engine::from_project_root(&args.project)?;
+            println!("Validating configuration...\n");
+            let diagnostics = engine.analyze_configuration(&[]).await;
+            let mut errors = 0;
+            let mut warnings = 0;
+            for diagnostic in diagnostics {
+                match diagnostic.severity {
+                    strata_config::DiagnosticSeverity::Error => errors += 1,
+                    strata_config::DiagnosticSeverity::Warning => warnings += 1,
+                    strata_config::DiagnosticSeverity::Information => {}
+                }
+                println!(
+                    "{}:{}:{}: {}: {}",
+                    diagnostic.file.display(),
+                    diagnostic.range.start.line + 1,
+                    diagnostic.range.start.column + 1,
+                    match diagnostic.severity {
+                        strata_config::DiagnosticSeverity::Error => "error",
+                        strata_config::DiagnosticSeverity::Warning => "warning",
+                        strata_config::DiagnosticSeverity::Information => "info",
+                    },
+                    diagnostic.message
+                );
+            }
+            if errors > 0 {
+                bail!(
+                    "Validation failed: {errors} {}, {warnings} {}",
+                    if errors == 1 { "error" } else { "errors" },
+                    if warnings == 1 { "warning" } else { "warnings" }
+                );
+            }
+            println!("Validation succeeded: no errors found ({warnings} warnings).");
+        }
+        Some(Commands::Provider { command: _ }) => todo!(),
+        Some(Commands::State { command: _ } ) => todo!(),
+        None => {
+            use clap::CommandFactory;
+
+            StrataCli::command().print_help()?;
+            println!();
+        }
     }
 
     Ok(())
+}
+
+fn progress_spinner(message: &'static str) -> Result<ProgressBar> {
+    let spinner = ProgressBar::new_spinner();
+    spinner.set_style(ProgressStyle::with_template("{spinner:.cyan} {msg}")?);
+    spinner.set_message(message);
+    spinner.enable_steady_tick(Duration::from_millis(100));
+    Ok(spinner)
+}
+
+async fn finish_engine<T>(
+    engine: &mut Engine,
+    result: Result<T>,
+    spinner: &ProgressBar,
+) -> Result<T> {
+    spinner.set_message("Shutting down providers...");
+    let shutdown = engine.shutdown_providers().await;
+    spinner.finish_and_clear();
+    match (result, shutdown) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(operation_error), Err(shutdown_error)) => {
+            Err(operation_error
+                .context(format!("provider shutdown also failed: {shutdown_error:#}")))
+        }
+    }
 }
 
 fn confirm_action(action: &str, auto_approve: bool) -> Result<bool> {
@@ -425,20 +580,20 @@ fn confirm_action(action: &str, auto_approve: bool) -> Result<bool> {
     ))
 }
 
-fn print_progress(progress: &ApplyProgress) {
+fn print_progress(spinner: &ProgressBar, progress: &ApplyProgress) {
     let marker = match progress.marker {
         "+" => progress.marker.green().to_string(),
         "~" => progress.marker.yellow().to_string(),
         "-" => progress.marker.red().to_string(),
         _ => progress.marker.to_owned(),
     };
-    println!(
+    spinner.println(format!(
         "{} {} ({})\n  Resource {} successfully.",
         marker,
         progress.resource_id.0,
         progress.resource_type.0,
         progress.action.green()
-    );
+    ));
 }
 
 fn plan_attribute_line<T: fmt::Display>(

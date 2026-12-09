@@ -8,8 +8,8 @@ use starlark::{
     starlark_module, starlark_simple_value,
     syntax::{AstModule, Dialect},
     values::{
-        FrozenHeapName, Heap, StarlarkValue, Value, ValueLike, dict::DictRef, none::NoneType,
-        starlark_value,
+        FrozenHeapName, Heap, StarlarkValue, Value, ValueLike, dict::DictRef, list::ListRef,
+        none::NoneType, starlark_value,
     },
 };
 use std::{
@@ -23,10 +23,38 @@ use strata_core::{
     schema::{AttributeType, ProviderSchema, ResourceSchema},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+    Information,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SourcePosition {
+    pub line: usize,
+    pub column: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SourceRange {
+    pub start: SourcePosition,
+    pub end: SourcePosition,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationDiagnostic {
+    pub file: PathBuf,
+    pub range: SourceRange,
+    pub severity: DiagnosticSeverity,
+    pub message: String,
+}
+
 #[derive(ProvidesStaticType)]
 struct ProviderContext<'a> {
     providers: &'a BTreeMap<String, ProviderSchema>,
     resources: &'a RefCell<BTreeMap<String, ResourceDefinition>>,
+    diagnostics: Option<&'a RefCell<Vec<ValidationDiagnostic>>>,
 }
 
 #[derive(Allocative, ProvidesStaticType, Serialize)]
@@ -52,10 +80,8 @@ impl<'v> StarlarkValue<'v> for SensitiveString {
     fn add(&self, rhs: Value<'v>, heap: Heap<'v>) -> Option<starlark::Result<Value<'v>>> {
         let rhs = if let Some(rhs) = rhs.unpack_str() {
             rhs.to_owned()
-        } else if let Some(rhs) = rhs.downcast_ref::<Self>() {
-            rhs.0.clone()
         } else {
-            return None;
+            rhs.downcast_ref::<Self>()?.0.clone()
         };
         Some(Ok(heap.alloc(Self(format!("{}{rhs}", self.0)))))
     }
@@ -72,6 +98,7 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] ty: String,
         #[starlark(require = pos)] name: String,
         #[starlark(require = pos)] config: DictRef<'v>,
+        #[starlark(default = NoneType)] depends_on: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<NoneType> {
         let context = eval
@@ -80,45 +107,94 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
             .downcast_ref::<ProviderContext>()
             .ok_or_else(|| anyhow!("Invalid evaluator context."))?;
 
-        let matches: Vec<_> = context
-            .providers
-            .iter()
-            .filter(|(_, provider)| provider.resource_schemas.contains_key(&ty))
-            .collect();
-        let provider = match matches.as_slice() {
-            [] => bail!("No installed provider supports resource type `{ty}`."),
-            [(_, provider)] => *provider,
-            _ => {
-                let provider_names = matches
-                    .iter()
-                    .map(|(provider_name, _)| provider_name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                bail!(
-                    "Resource type `{ty}` is ambiguous; supported by multiple providers: {provider_names}."
-                );
+        let result = (|| -> anyhow::Result<()> {
+            let matches: Vec<_> = context
+                .providers
+                .iter()
+                .filter(|(_, provider)| provider.resource_schemas.contains_key(&ty))
+                .collect();
+            let provider = match matches.as_slice() {
+                [] => bail!("No installed provider supports resource type `{ty}`."),
+                [(_, provider)] => *provider,
+                _ => {
+                    let provider_names = matches
+                        .iter()
+                        .map(|(provider_name, _)| provider_name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    bail!(
+                        "Resource type `{ty}` is ambiguous; supported by multiple providers: {provider_names}."
+                    );
+                }
+            };
+            let schema = &provider.resource_schemas[&ty];
+            let (attributes, sensitive_attributes) = if context.diagnostics.is_some() {
+                let (attributes, sensitive_attributes, errors) =
+                    collect_config_errors(config, schema, eval.heap());
+                if !errors.is_empty() {
+                    if let Some(diagnostics) = context.diagnostics {
+                        diagnostics
+                            .borrow_mut()
+                            .extend(errors.into_iter().map(|message| {
+                                diagnostic_from_eval(eval, DiagnosticSeverity::Error, message)
+                            }));
+                    }
+                    return Ok(());
+                }
+                (attributes, sensitive_attributes)
+            } else {
+                validate_config(config, schema, eval.heap())?
+            };
+            let address = format!("{ty}.{name}");
+            let depends_on = if depends_on.is_none() {
+                Vec::new()
+            } else {
+                let list = ListRef::from_value(depends_on)
+                    .ok_or_else(|| anyhow!("`depends_on` must be a list of resource addresses."))?;
+                list.iter()
+                    .map(|value| {
+                        value
+                            .unpack_str()
+                            .map(|address| ResourceId(address.to_owned()))
+                            .ok_or_else(|| {
+                                anyhow!("`depends_on` entries must be resource addresses.")
+                            })
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?
+            };
+            let definition = ResourceDefinition {
+                address: ResourceId(address.clone()),
+                resource_type: ResourceType(ty),
+                attributes,
+                depends_on,
+                sensitive_attributes,
+            };
+
+            let mut resources = context
+                .resources
+                .try_borrow_mut()
+                .map_err(|_| anyhow!("Resource registry is already mutably borrowed."))?;
+            if resources.contains_key(&address) {
+                bail!("Duplicate resource address `{address}`.");
             }
-        };
-        let schema = &provider.resource_schemas[&ty];
-        let (attributes, sensitive_attributes) = validate_config(config, schema, eval.heap())?;
-        let address = format!("{ty}.{name}");
-        let definition = ResourceDefinition {
-            address: ResourceId(address.clone()),
-            resource_type: ResourceType(ty),
-            attributes,
-            sensitive_attributes,
-        };
+            resources.insert(address, definition);
+            Ok(())
+        })();
 
-        let mut resources = context
-            .resources
-            .try_borrow_mut()
-            .map_err(|_| anyhow!("Resource registry is already mutably borrowed."))?;
-        if resources.contains_key(&address) {
-            bail!("Duplicate resource address `{address}`.");
+        match result {
+            Ok(()) => Ok(NoneType),
+            Err(error) => {
+                let Some(diagnostics) = context.diagnostics else {
+                    return Err(error);
+                };
+                diagnostics.borrow_mut().push(diagnostic_from_eval(
+                    eval,
+                    DiagnosticSeverity::Error,
+                    error.to_string(),
+                ));
+                Ok(NoneType)
+            }
         }
-        resources.insert(address, definition);
-
-        Ok(NoneType)
     }
 
     fn env(#[starlark(require = pos)] name: String) -> anyhow::Result<String> {
@@ -156,26 +232,62 @@ fn validate_config<'v>(
     schema: &ResourceSchema,
     heap: Heap<'v>,
 ) -> anyhow::Result<(ResourceAttributes, BTreeSet<String>)> {
+    let (attributes, sensitive_attributes, errors) = collect_config_errors(config, schema, heap);
+    if let Some(error) = errors.into_iter().next() {
+        bail!("{error}");
+    }
+    Ok((attributes, sensitive_attributes))
+}
+
+fn collect_config_errors<'v>(
+    config: DictRef<'v>,
+    schema: &ResourceSchema,
+    heap: Heap<'v>,
+) -> (ResourceAttributes, BTreeSet<String>, Vec<String>) {
     let mut attributes = ResourceAttributes::new();
     let mut sensitive_attributes = BTreeSet::new();
+    let mut errors = Vec::new();
 
     for (key, value) in config.iter() {
-        let key = key
-            .unpack_str()
-            .ok_or_else(|| anyhow!("Resource configuration attribute names must be strings."))?;
-        let attribute_schema = schema
-            .attributes
-            .get(key)
-            .ok_or_else(|| anyhow!("Unknown resource configuration attribute `{key}`."))?;
-        if attribute_schema.computed {
-            bail!("Computed attribute `{key}` cannot be set in resource configuration.");
+        let Some(key) = key.unpack_str() else {
+            errors.push("Resource configuration attribute names must be strings.".to_owned());
+            continue;
+        };
+        let Some(attribute_schema) = schema.attributes.get(key) else {
+            errors.push(format!("Unknown resource configuration attribute `{key}`."));
+            continue;
+        };
+        let terraform_optional = attribute_schema
+            .metadata
+            .get("terraform_optional")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if attribute_schema.computed && !terraform_optional {
+            errors.push(format!(
+                "Computed attribute `{key}` cannot be set in resource configuration."
+            ));
+            continue;
         }
 
-        let sensitive = attribute_schema.sensitive || contains_sensitive_value(value, heap)?;
-        let value = value.to_json_value().map_err(|_| {
-            anyhow!("Resource configuration attribute `{key}` is not JSON-compatible.")
-        })?;
-        validate_attribute_type(&value, &attribute_schema.attribute_type, key)?;
+        let sensitive = match contains_sensitive_value(value, heap) {
+            Ok(sensitive) => attribute_schema.sensitive || sensitive,
+            Err(error) => {
+                errors.push(error.to_string());
+                continue;
+            }
+        };
+        let value = match value.to_json_value() {
+            Ok(value) => value,
+            Err(_) => {
+                errors.push(format!(
+                    "Resource configuration attribute `{key}` is not JSON-compatible."
+                ));
+                continue;
+            }
+        };
+        if let Err(error) = validate_attribute_type(&value, &attribute_schema.attribute_type, key) {
+            errors.push(error.to_string());
+        }
         if sensitive {
             sensitive_attributes.insert(key.to_owned());
         }
@@ -184,11 +296,13 @@ fn validate_config<'v>(
 
     for (name, attribute_schema) in &schema.attributes {
         if attribute_schema.required && !attributes.contains_key(name) {
-            bail!("Required resource configuration attribute `{name}` is missing.");
+            errors.push(format!(
+                "Required resource configuration attribute `{name}` is missing."
+            ));
         }
     }
 
-    Ok((attributes, sensitive_attributes))
+    (attributes, sensitive_attributes, errors)
 }
 
 fn contains_sensitive_value<'v>(value: Value<'v>, heap: Heap<'v>) -> anyhow::Result<bool> {
@@ -275,6 +389,101 @@ fn attribute_type_name(attribute_type: &AttributeType) -> &'static str {
     }
 }
 
+fn diagnostic_from_eval(
+    eval: &Evaluator<'_, '_, '_>,
+    severity: DiagnosticSeverity,
+    message: String,
+) -> ValidationDiagnostic {
+    let location = eval.call_stack_top_location();
+    let (file, range) = match location {
+        Some(location) => {
+            let span = location.resolve_span();
+            (
+                PathBuf::from(location.filename()),
+                SourceRange {
+                    start: SourcePosition {
+                        line: span.begin.line,
+                        column: span.begin.column,
+                    },
+                    end: SourcePosition {
+                        line: span.end.line,
+                        column: span.end.column,
+                    },
+                },
+            )
+        }
+        None => (PathBuf::from("main.strata"), SourceRange::default()),
+    };
+    ValidationDiagnostic {
+        file,
+        range,
+        severity,
+        message,
+    }
+}
+
+fn diagnostic_from_error(error: &anyhow::Error, fallback_file: &Path) -> ValidationDiagnostic {
+    let located = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<LocatedStarlarkError>());
+    let (file, range) = match located {
+        Some(located) => (located.file.clone(), located.range),
+        None => (fallback_file.to_path_buf(), SourceRange::default()),
+    };
+    ValidationDiagnostic {
+        file,
+        range,
+        severity: DiagnosticSeverity::Error,
+        message: located.map_or_else(|| error.to_string(), |located| located.message.clone()),
+    }
+}
+
+#[derive(Debug)]
+struct LocatedStarlarkError {
+    file: PathBuf,
+    range: SourceRange,
+    message: String,
+}
+
+impl LocatedStarlarkError {
+    fn new(error: starlark::Error) -> Self {
+        error.span().map_or_else(
+            || Self {
+                file: PathBuf::from("main.strata"),
+                range: SourceRange::default(),
+                message: error.to_string(),
+            },
+            |span| Self::at_span(span, error.to_string()),
+        )
+    }
+
+    fn at_span(span: &starlark::codemap::FileSpan, message: String) -> Self {
+        let resolved = span.resolve_span();
+        Self {
+            file: PathBuf::from(span.filename()),
+            range: SourceRange {
+                start: SourcePosition {
+                    line: resolved.begin.line,
+                    column: resolved.begin.column,
+                },
+                end: SourcePosition {
+                    line: resolved.end.line,
+                    column: resolved.end.column,
+                },
+            },
+            message,
+        }
+    }
+}
+
+impl fmt::Display for LocatedStarlarkError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LocatedStarlarkError {}
+
 #[derive(Debug)]
 pub struct StarlarkEngine {
     globals: Globals,
@@ -325,6 +534,7 @@ impl StarlarkEngine {
         let context = ProviderContext {
             providers: &self.providers,
             resources: &self.resources,
+            diagnostics: None,
         };
 
         self.evaluate_module(
@@ -333,7 +543,93 @@ impl StarlarkEngine {
             &context,
             &mut Vec::new(),
             &mut HashMap::new(),
+            None,
         )
+    }
+
+    pub fn analyze_file(
+        &self,
+        path: impl AsRef<Path>,
+        source: Option<&str>,
+    ) -> Vec<ValidationDiagnostic> {
+        let source_override = source.map(|source| (path.as_ref().to_path_buf(), source.to_owned()));
+        self.analyze_file_with_sources(
+            path.as_ref(),
+            source_override
+                .as_ref()
+                .map(std::slice::from_ref)
+                .unwrap_or_default(),
+        )
+    }
+
+    pub fn analyze_file_with_sources(
+        &self,
+        path: impl AsRef<Path>,
+        sources: &[(PathBuf, String)],
+    ) -> Vec<ValidationDiagnostic> {
+        let mut diagnostics = Vec::new();
+        let root = match fs::canonicalize(&self.root) {
+            Ok(root) => root,
+            Err(error) => {
+                diagnostics.push(ValidationDiagnostic {
+                    file: path.as_ref().to_path_buf(),
+                    range: SourceRange::default(),
+                    severity: DiagnosticSeverity::Error,
+                    message: format!(
+                        "failed to resolve project root `{}`: {error}",
+                        self.root.display()
+                    ),
+                });
+                return diagnostics;
+            }
+        };
+        let entry = match resolve_path(&root, path.as_ref()) {
+            Ok(entry) => entry,
+            Err(error) => {
+                diagnostics.push(ValidationDiagnostic {
+                    file: path.as_ref().to_path_buf(),
+                    range: SourceRange::default(),
+                    severity: DiagnosticSeverity::Error,
+                    message: error.to_string(),
+                });
+                return diagnostics;
+            }
+        };
+        self.resources.borrow_mut().clear();
+        let collector = RefCell::new(Vec::new());
+        let context = ProviderContext {
+            providers: &self.providers,
+            resources: &self.resources,
+            diagnostics: Some(&collector),
+        };
+        let mut overrides = BTreeMap::new();
+        for (file, source) in sources {
+            match resolve_path(&root, file) {
+                Ok(file) => {
+                    overrides.insert(file, source.clone());
+                }
+                Err(error) => diagnostics.push(ValidationDiagnostic {
+                    file: file.clone(),
+                    range: SourceRange::default(),
+                    severity: DiagnosticSeverity::Error,
+                    message: error.to_string(),
+                }),
+            }
+        }
+        let mut active = Vec::new();
+        let mut cache = HashMap::new();
+        if let Err(error) = self.evaluate_module(
+            &root,
+            &entry,
+            &context,
+            &mut active,
+            &mut cache,
+            Some(&overrides),
+        ) {
+            diagnostics.push(diagnostic_from_error(&error, path.as_ref()));
+        }
+        diagnostics.extend(collector.into_inner());
+        diagnostics
     }
 
     fn evaluate_module(
@@ -343,6 +639,7 @@ impl StarlarkEngine {
         context: &ProviderContext<'_>,
         active: &mut Vec<PathBuf>,
         cache: &mut HashMap<PathBuf, FrozenModule>,
+        overrides: Option<&BTreeMap<PathBuf, String>>,
     ) -> Result<FrozenModule> {
         if let Some(module) = cache.get(path) {
             return Ok(module.clone());
@@ -358,7 +655,7 @@ impl StarlarkEngine {
         }
 
         active.push(path.to_path_buf());
-        let result = self.evaluate_module_inner(root, path, context, active, cache);
+        let result = self.evaluate_module_inner(root, path, context, active, cache, overrides);
         active.pop();
 
         let module = result?;
@@ -373,17 +670,28 @@ impl StarlarkEngine {
         context: &ProviderContext<'_>,
         active: &mut Vec<PathBuf>,
         cache: &mut HashMap<PathBuf, FrozenModule>,
+        overrides: Option<&BTreeMap<PathBuf, String>>,
     ) -> Result<FrozenModule> {
-        let source = fs::read_to_string(path)
-            .with_context(|| format!("failed to read Starlark module `{}`", path.display()))?;
+        let source = match overrides.and_then(|overrides| overrides.get(path)) {
+            Some(source) => source.clone(),
+            None => fs::read_to_string(path)
+                .with_context(|| format!("failed to read Starlark module `{}`", path.display()))?,
+        };
         let display_path = display_module_path(root, path);
         let ast = AstModule::parse(&display_path, source, &Dialect::Standard)
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+            .map_err(|error| anyhow::Error::new(LocatedStarlarkError::new(error)))?;
 
         let mut modules = Vec::new();
         for load in ast.loads() {
-            let loaded_path = resolve_path(root, Path::new(load.module_id))?;
-            let loaded_module = self.evaluate_module(root, &loaded_path, context, active, cache)?;
+            let loaded_path = resolve_path(root, Path::new(load.module_id)).map_err(|error| {
+                if context.diagnostics.is_some() {
+                    anyhow::Error::new(LocatedStarlarkError::at_span(&load.span, error.to_string()))
+                } else {
+                    error
+                }
+            })?;
+            let loaded_module =
+                self.evaluate_module(root, &loaded_path, context, active, cache, overrides)?;
             modules.push((load.module_id.to_owned(), loaded_module));
         }
 
@@ -391,19 +699,19 @@ impl StarlarkEngine {
             .iter()
             .map(|(name, module)| (name.as_str(), module))
             .collect();
-        let mut loader = ReturnFileLoader { modules: &modules };
+        let loader = ReturnFileLoader { modules: &modules };
 
         Module::with_temp_heap(|module| -> starlark::Result<FrozenModule> {
             {
                 let mut evaluator = Evaluator::new(&module);
-                evaluator.set_loader(&mut loader);
+                evaluator.set_loader(&loader);
                 evaluator.extra = Some(context);
                 evaluator.eval_module(ast, &self.globals)?;
             }
 
             Ok(module.freeze_named(FrozenHeapName::User(Box::new(display_path)))?)
         })
-        .map_err(|error| anyhow::anyhow!("{error}"))
+        .map_err(|error| anyhow::Error::new(LocatedStarlarkError::new(error)))
         .context("failed to evaluate Starlark module")
     }
 }
@@ -513,6 +821,125 @@ mod tests {
 
         let module = StarlarkEngine::with_root(&project.0).parse().unwrap();
         assert_eq!(module.get("result").unwrap().unpack_str(), Some("hello!"));
+    }
+
+    #[test]
+    fn analysis_reports_multiple_schema_errors_at_resource_locations() {
+        let project = TestProject::new();
+        let source = "resource(\"bucket\", \"demo\", {\"unknown\": True, \"count\": \"many\"})\nresource(\"missing\", \"other\", {})\n";
+        project.write("main.strata", source);
+        let schema = provider_schema(
+            "bucket",
+            serde_json::json!({
+                "name": {"type": "string", "required": true},
+                "count": {"type": "number"}
+            }),
+        );
+        let engine = StarlarkEngine::with_root_and_providers(
+            &project.0,
+            BTreeMap::from([("storage".to_owned(), schema)]),
+        );
+
+        let diagnostics = engine.analyze_file("main.strata", None);
+
+        assert_eq!(diagnostics.len(), 4);
+        assert!(
+            diagnostics[0]
+                .message
+                .contains("Unknown resource configuration attribute")
+        );
+        assert!(diagnostics[1].message.contains("must be of type number"));
+        assert!(
+            diagnostics[2]
+                .message
+                .contains("Required resource configuration attribute")
+        );
+        assert!(
+            diagnostics[3]
+                .message
+                .contains("No installed provider supports")
+        );
+        assert_eq!(diagnostics[0].file, PathBuf::from("main.strata"));
+        assert_eq!(diagnostics[0].range.start.line, 0);
+        assert!(diagnostics[0].range.end.column > diagnostics[0].range.start.column);
+    }
+
+    #[test]
+    fn analysis_reports_syntax_errors_and_undefined_references() {
+        let project = TestProject::new();
+        project.write("main.strata", "value = missing_name\n");
+        let engine = StarlarkEngine::with_root(&project.0);
+
+        let undefined = engine.analyze_file("main.strata", None);
+        assert_eq!(undefined.len(), 1);
+        assert!(undefined[0].message.contains("missing_name"));
+        assert_eq!(undefined[0].range.start.line, 0);
+
+        let syntax = engine.analyze_file("main.strata", Some("value = ("));
+        assert_eq!(syntax.len(), 1);
+        assert_eq!(syntax[0].file, PathBuf::from("main.strata"));
+        assert!(syntax[0].message.len() > 0);
+    }
+
+    #[test]
+    fn analysis_detects_duplicate_addresses_and_missing_modules() {
+        let project = TestProject::new();
+        project.write(
+            "main.strata",
+            "resource(\"bucket\", \"same\", {})\nresource(\"bucket\", \"same\", {})\n",
+        );
+        let schema = provider_schema("bucket", serde_json::json!({}));
+        let engine = StarlarkEngine::with_root_and_providers(
+            &project.0,
+            BTreeMap::from([("storage".to_owned(), schema)]),
+        );
+
+        let duplicate = engine.analyze_file("main.strata", None);
+        assert_eq!(duplicate.len(), 1);
+        assert!(duplicate[0].message.contains("Duplicate resource address"));
+
+        let missing = engine.analyze_file("main.strata", Some("load('missing.star', 'value')\n"));
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].message.contains("missing.star"));
+        assert_eq!(missing[0].file, PathBuf::from("main.strata"));
+        assert_eq!(missing[0].range.start.line, 0);
+        assert!(missing[0].range.end.column > missing[0].range.start.column);
+    }
+
+    #[test]
+    fn analysis_uses_unsaved_source_overlays() {
+        let project = TestProject::new();
+        project.write("main.strata", "value = 1\n");
+        let engine = StarlarkEngine::with_root(&project.0);
+
+        let diagnostics = engine.analyze_file("main.strata", Some("value = ("));
+
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message.len() > 0);
+    }
+
+    #[test]
+    fn analysis_tracks_resources_and_overlays_in_loaded_modules() {
+        let project = TestProject::new();
+        project.write("main.strata", "load('resources.star', 'value')\n");
+        project.write("resources.star", "value = 1\n");
+        let schema = provider_schema("bucket", serde_json::json!({}));
+        let engine = StarlarkEngine::with_root_and_providers(
+            &project.0,
+            BTreeMap::from([("storage".to_owned(), schema)]),
+        );
+
+        let diagnostics = engine.analyze_file_with_sources(
+            "main.strata",
+            &[(
+                PathBuf::from("resources.star"),
+                "resource(\"bucket\", \"demo\", {\"unsupported\": True})\nvalue = 1\n".to_owned(),
+            )],
+        );
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].file, PathBuf::from("resources.star"));
+        assert!(diagnostics[0].message.contains("unsupported"));
     }
 
     #[test]
@@ -670,6 +1097,29 @@ mod tests {
         .unwrap_err();
 
         assert!(format!("{error:#}").contains("Computed attribute `arn` cannot be set"));
+    }
+
+    #[test]
+    fn allows_optional_computed_attributes_in_configuration() {
+        let schema = provider_schema(
+            "local_file",
+            serde_json::json!({
+                "file_permission": {
+                    "type": "string",
+                    "computed": true,
+                    "terraform_optional": true
+                }
+            }),
+        );
+        let providers = BTreeMap::from([("terraform:hashicorp/local@2.5.0".to_owned(), schema)]);
+
+        let definitions = evaluate_resource(
+            r#"resource("local_file", "test", {"file_permission": "0644"})"#,
+            providers,
+        )
+        .unwrap();
+
+        assert_eq!(definitions[0].attributes["file_permission"], "0644");
     }
 
     #[test]

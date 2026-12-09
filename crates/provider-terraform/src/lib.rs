@@ -1,4 +1,4 @@
-//! Terraform Plugin Protocol v6 compatibility for Strata.
+//! Terraform Plugin Protocol v5/v6 compatibility for Strata.
 //!
 //! The engine discovers providers from `.terraform/providers` and
 //! `.strata/terraform-providers`. Additional roots can be supplied through
@@ -21,7 +21,6 @@ use std::{collections::BTreeMap, path::PathBuf};
 use anyhow::{Context, Result, bail};
 use discovery::{TerraformProviderInstallation, discover_providers};
 use instance::TerraformProvider;
-use tracing::warn;
 
 pub use discovery::TerraformProviderInstallation as ProviderInstallation;
 pub use instance::TerraformProvider as ProviderInstance;
@@ -59,14 +58,17 @@ impl TerraformAdapter {
         &self.installations
     }
 
-    pub fn launch_provider(&mut self, provider: &str) -> Result<()> {
+    pub async fn launch_provider(&mut self, provider: &str) -> Result<()> {
         if self.running.contains_key(provider) {
             return Ok(());
         }
         let matches = self
             .installations
             .iter()
-            .filter(|installation| installation.name == provider || installation.source == provider)
+            .filter(|installation| {
+                installation.address.name == provider
+                || installation.address.to_string() == provider
+            })
             .cloned()
             .collect::<Vec<_>>();
         let installation = match matches.as_slice() {
@@ -76,27 +78,44 @@ impl TerraformAdapter {
                 "Terraform provider selector `{provider}` matches multiple installed versions"
             ),
         };
-        let key = installation.source.clone();
+        let key = installation.address.to_string().clone();
         let instance = TerraformProvider::launch(installation)
+            .await
             .with_context(|| format!("failed to launch Terraform provider `{key}`"))?;
         self.running.insert(key, instance);
         Ok(())
     }
 
-    pub fn launch_all_providers(&mut self) -> Result<()> {
+    pub async fn launch_all_providers(&mut self) -> Result<()> {
         let installations = self.installations.clone();
         let mut sources = BTreeMap::<String, usize>::new();
         for installation in &installations {
-            *sources.entry(installation.source.clone()).or_default() += 1;
+            *sources.entry(installation.address.to_string().clone()).or_default() += 1;
         }
         for installation in installations {
-            if sources[&installation.source] > 1 {
+            if sources[&installation.address.to_string()] > 1 {
                 bail!(
                     "multiple versions of Terraform provider `{}` are installed; select one version explicitly",
-                    installation.source
+                    installation.address
                 );
             }
-            self.launch_provider(&installation.source)?;
+            self.launch_provider(&installation.address.to_string()).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown(&mut self) -> Result<()> {
+        let mut errors = Vec::new();
+        for (source, provider) in &mut self.running {
+            if let Err(error) = provider.shutdown().await {
+                errors.push(format!("{source}: {error:#}"));
+            }
+        }
+        if !errors.is_empty() {
+            bail!(
+                "failed to shut down Terraform providers: {}",
+                errors.join("; ")
+            );
         }
         Ok(())
     }
@@ -113,15 +132,5 @@ impl TerraformAdapter {
 impl Default for TerraformAdapter {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Drop for TerraformAdapter {
-    fn drop(&mut self) {
-        for (source, provider) in &mut self.running {
-            if let Err(error) = provider.shutdown() {
-                warn!(provider = %source, %error, "Terraform provider shutdown failed");
-            }
-        }
     }
 }

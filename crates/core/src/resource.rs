@@ -22,7 +22,9 @@ pub struct ResourceDefinition {
     pub address: ResourceId,
     pub resource_type: ResourceType,
     pub attributes: ResourceAttributes,
-    /// Marks attributes for redaction; serialized values remain unencrypted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<ResourceId>,
+    /// Marks attributes for redaction in logs; values are still passed to providers.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub sensitive_attributes: BTreeSet<String>,
 }
@@ -32,7 +34,9 @@ pub struct ResourceState {
     pub address: ResourceId,
     pub resource_type: ResourceType,
     pub attributes: ResourceAttributes,
-    /// Marks attributes for redaction; serialized values remain unencrypted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<ResourceId>,
+    /// Marks attributes for redaction; state-file persistence omits their values.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub sensitive_attributes: BTreeSet<String>,
     /// Opaque provider-owned state, kept outside user-visible resource attributes.
@@ -151,6 +155,7 @@ mod tests {
                 "metadata": { "owner": "test" }
             }))
             .unwrap(),
+            depends_on: Vec::new(),
             sensitive_attributes: BTreeSet::new(),
         }
     }
@@ -176,6 +181,7 @@ mod tests {
                 address: ResourceId("file.example".to_owned()),
                 resource_type: ResourceType("local_file".to_owned()),
                 attributes: definition().attributes.clone(),
+                depends_on: Vec::new(),
                 sensitive_attributes: BTreeSet::new(),
                 provider_metadata: BTreeMap::new(),
             },
@@ -216,6 +222,7 @@ mod tests {
                 "password": "do-not-print"
             }))
             .unwrap(),
+            depends_on: Vec::new(),
             ..definition()
         };
         let serialized = serde_json::to_value(&definition).unwrap();
@@ -243,6 +250,7 @@ mod tests {
                 address: ResourceId("file.example".to_owned()),
                 resource_type: ResourceType("local_file".to_owned()),
                 attributes: definition().attributes,
+                depends_on: Vec::new(),
                 sensitive_attributes: BTreeSet::new(),
                 provider_metadata: BTreeMap::new(),
             }

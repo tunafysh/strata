@@ -1,14 +1,28 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+use std::path::Path;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+use rmcp::{ErrorData, ServiceExt, model::ErrorCode, transport::stdio};
+use tracing::info;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
+mod tools;
+
+pub async fn server(project: Option<impl AsRef<Path>>) -> Result<(), ErrorData> {
+    let transport = stdio();
+
+    let service = tools::Strata::new(project)
+        .await
+        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+
+    let server = service
+        .serve(transport)
+        .await
+        .map_err(|e| ErrorData::new(ErrorCode(2), e.to_string(), None))?;
+
+    info!("Server made, Running.");
+
+    server
+        .waiting()
+        .await
+        .map_err(|e| ErrorData::new(ErrorCode(1), e.to_string(), None))?;
+
+    Ok(())
 }

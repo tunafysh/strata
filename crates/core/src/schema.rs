@@ -47,6 +47,8 @@ pub struct AttributeSchema {
     #[serde(default)]
     pub sensitive: bool,
     #[serde(default)]
+    pub requires_replace: bool,
+    #[serde(default)]
     pub description: Option<String>,
     #[serde(flatten)]
     pub metadata: SchemaMetadata,
@@ -66,6 +68,7 @@ impl Serialize for AttributeSchema {
             + usize::from(self.required)
             + usize::from(self.computed)
             + usize::from(self.sensitive)
+            + usize::from(self.requires_replace)
             + usize::from(self.description.is_some())
             + metadata_count;
         let mut map = serializer.serialize_map(Some(field_count))?;
@@ -81,6 +84,9 @@ impl Serialize for AttributeSchema {
         }
         if self.sensitive {
             map.serialize_entry("sensitive", &self.sensitive)?;
+        }
+        if self.requires_replace {
+            map.serialize_entry("requires_replace", &self.requires_replace)?;
         }
         if let Some(description) = &self.description {
             map.serialize_entry("description", description)?;
@@ -108,7 +114,7 @@ fn is_dynamic(attribute_type: &AttributeType) -> bool {
 fn is_standardized_attribute_key(key: &str) -> bool {
     matches!(
         key,
-        "type" | "required" | "computed" | "sensitive" | "description"
+        "type" | "required" | "computed" | "sensitive" | "requires_replace" | "description"
     )
 }
 
@@ -171,6 +177,7 @@ mod tests {
         assert!(!attribute.required);
         assert!(!attribute.computed);
         assert!(!attribute.sensitive);
+        assert!(!attribute.requires_replace);
         assert_eq!(attribute.description, None);
         assert_eq!(attribute.metadata["provider_extension"]["mode"], "legacy");
         assert_eq!(
@@ -236,6 +243,7 @@ mod tests {
         metadata.insert("required".to_owned(), json!(false));
         metadata.insert("computed".to_owned(), json!(false));
         metadata.insert("sensitive".to_owned(), json!(false));
+        metadata.insert("requires_replace".to_owned(), json!(false));
         metadata.insert("description".to_owned(), json!("metadata description"));
         metadata.insert("provider_extension".to_owned(), json!("preserved"));
 
@@ -244,6 +252,7 @@ mod tests {
             required: true,
             computed: true,
             sensitive: true,
+            requires_replace: true,
             description: Some("standard description".to_owned()),
             metadata,
         };
@@ -260,6 +269,7 @@ mod tests {
         assert!(decoded.required);
         assert!(decoded.computed);
         assert!(decoded.sensitive);
+        assert!(decoded.requires_replace);
         assert_eq!(decoded.description.as_deref(), Some("standard description"));
         assert_eq!(
             decoded.metadata,

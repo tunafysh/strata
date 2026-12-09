@@ -3,16 +3,16 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
 };
-use strata_config::StarlarkEngine;
+use strata_config::{DiagnosticSeverity, SourceRange, StarlarkEngine, ValidationDiagnostic};
 use strata_core::{
-    provider::Provider,
-    resource::{
+    manifest::{Manifest, ProviderAddress}, provider::Provider, resource::{
         OperationInput, OperationOutput, ResourceDefinition, ResourceOperation, ResourceState,
         ResourceType,
-    },
-    schema::ProviderSchema,
+    }, schema::ProviderSchema,
 };
 use strata_planner::{Plan, PlannedResourceChange, Planner, PlannerOperations};
 use strata_provider_runtime::{ProviderInstance, ProviderRuntime};
@@ -20,6 +20,7 @@ use strata_provider_terraform::{
     ProviderInstance as TerraformProviderInstance, discovery::discover_providers,
 };
 use thiserror::Error;
+use tokio::task::JoinSet;
 use tracing::instrument;
 
 pub struct Engine {
@@ -45,12 +46,24 @@ pub struct ApplySummary {
     pub deleted: usize,
 }
 
-trait ProviderOperations {
+trait ProviderOperations: Send {
     fn execute(
         &mut self,
         operation: ResourceOperation,
         input: OperationInput,
     ) -> Result<OperationOutput>;
+
+    fn requires_replacement(
+        &mut self,
+        _current: &ResourceState,
+        _desired: &ResourceDefinition,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn shutdown(&mut self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 struct ExecutionPlan {
@@ -84,12 +97,37 @@ impl ProviderOperations for TerraformProviderInstance {
         for diagnostic in self.take_diagnostics() {
             let diagnostic = redact_sensitive_values(&diagnostic, &sensitive_values);
             tracing::warn!(
-                provider = %self.installation().source,
+                provider = %&self.installation().address,
                 diagnostic = %diagnostic,
                 "Terraform provider warning"
             );
         }
         result
+    }
+
+    fn requires_replacement(
+        &mut self,
+        current: &ResourceState,
+        desired: &ResourceDefinition,
+    ) -> Result<bool> {
+        let sensitive_values = sensitive_values_from_input(&OperationInput::Update {
+            current: current.clone(),
+            desired: desired.clone(),
+        });
+        let result = TerraformProviderInstance::requires_replacement(self, current, desired);
+        for diagnostic in self.take_diagnostics() {
+            let diagnostic = redact_sensitive_values(&diagnostic, &sensitive_values);
+            tracing::warn!(
+                provider = %&self.installation().address,
+                diagnostic = %diagnostic,
+                "Terraform provider warning"
+            );
+        }
+        result
+    }
+
+    fn shutdown(&mut self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(TerraformProviderInstance::shutdown(self))
     }
 }
 
@@ -115,7 +153,7 @@ impl Engine {
         Self::from_project_root(".")
     }
 
-    fn from_project_root(root: impl AsRef<Path>) -> Result<Self> {
+    pub fn from_project_root(root: impl AsRef<Path>) -> Result<Self> {
         let root = fs::canonicalize(root.as_ref()).context("failed to resolve project root")?;
 
         Ok(Self {
@@ -166,19 +204,63 @@ impl Engine {
         Ok(())
     }
 
-    pub fn parse_configuration(&mut self) -> Result<Vec<ResourceDefinition>> {
-        self.load_providers()?;
+    pub fn providers(&self) -> Result<Vec<ProviderInfo>> {
+        list_providers(&self.project_root)
+    }
+
+    pub async fn parse_configuration(&mut self) -> Result<Vec<ResourceDefinition>> {
+        self.load_providers().await?;
         self.config_engine.parse()?;
         Ok(self.config_engine.resource_definitions())
     }
 
-    fn load_providers(&mut self) -> Result<()> {
+    pub async fn validate(&mut self) -> Result<()> {
+        let diagnostics = self.analyze_configuration(&[]).await;
+        let errors = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+            .count();
+        if errors > 0 {
+            bail!("configuration validation reported {errors} errors");
+        }
+        Ok(())
+    }
+
+    pub async fn analyze_configuration(
+        &mut self,
+        sources: &[(PathBuf, String)],
+    ) -> Vec<ValidationDiagnostic> {
+        if let Err(error) = self.load_providers().await {
+            return vec![ValidationDiagnostic {
+                file: PathBuf::from("main.strata"),
+                range: SourceRange::default(),
+                severity: DiagnosticSeverity::Error,
+                message: format!("Provider configuration error: {error:#}"),
+            }];
+        }
+        let diagnostics = self
+            .config_engine
+            .analyze_file_with_sources("main.strata", sources);
+        let mut diagnostics = diagnostics;
+        if let Err(error) = self.shutdown_providers().await {
+            diagnostics.push(ValidationDiagnostic {
+                file: PathBuf::from("main.strata"),
+                range: SourceRange::default(),
+                severity: DiagnosticSeverity::Error,
+                message: format!("Failed to shut down providers after validation: {error:#}"),
+            });
+        }
+        diagnostics
+    }
+
+    async fn load_providers(&mut self) -> Result<()> {
         if self.discover_providers && self.providers.is_none() {
-            let (provider_runtime, providers) = detect_providers(&self.project_root)?;
+            let (provider_runtime, providers) = detect_providers(&self.project_root).await?;
             let provider_schemas = providers
                 .iter()
                 .map(|(name, provider)| (name.clone(), provider.schema.clone()))
                 .collect();
+            let provider_schemas = provider_schemas_for_configuration(provider_schemas);
 
             self.config_engine = StarlarkEngine::with_root_and_providers(
                 self.project_root.clone(),
@@ -191,21 +273,32 @@ impl Engine {
         Ok(())
     }
 
-    pub fn plan(&mut self) -> Result<Plan> {
-        let (_, _, plan) = self.planning_inputs()?;
+    pub async fn plan(&mut self) -> Result<Plan> {
+        let (_, _, plan) = self.planning_inputs().await?;
         Ok(plan)
     }
 
-    pub fn apply(&mut self) -> Result<ApplySummary> {
-        self.apply_with_progress(|_| {})
+    pub async fn apply(&mut self) -> Result<ApplySummary> {
+        self.apply_with_progress(|_| {}).await
     }
 
-    pub fn apply_with_progress(
+    pub async fn apply_with_progress(
+        &mut self,
+        on_success: impl FnMut(&ApplyProgress),
+    ) -> Result<ApplySummary> {
+        self.apply_with_progress_and_status(on_success, |_| {})
+            .await
+    }
+
+    pub async fn apply_with_progress_and_status(
         &mut self,
         mut on_success: impl FnMut(&ApplyProgress),
+        mut on_status: impl FnMut(&'static str),
     ) -> Result<ApplySummary> {
-        let (desired, mut resources, plan) = self.planning_inputs()?;
+        on_status("Planning...");
+        let (desired, mut resources, plan) = self.planning_inputs().await?;
         let plan = self.execution_plan(&desired, &resources, plan)?;
+        on_status("Applying...");
         let mut summary = ApplySummary::default();
         let state_path = self.project_root.join(".strata/state.json");
 
@@ -221,9 +314,11 @@ impl Engine {
                 if let Some(state) = resources
                     .iter_mut()
                     .find(|state| state.address == change.resource_id)
-                    && state.sensitive_attributes != definition.sensitive_attributes
+                    && (state.sensitive_attributes != definition.sensitive_attributes
+                        || state.depends_on != definition.depends_on)
                 {
                     state.sensitive_attributes = definition.sensitive_attributes.clone();
+                    state.depends_on = definition.depends_on.clone();
                     persist_state(&state_path, &resources).with_context(|| {
                         format!(
                             "failed to persist sensitivity metadata for resource `{}`",
@@ -234,10 +329,175 @@ impl Engine {
                 continue;
             }
 
+            if change.operation == PlannerOperations::Replace {
+                let provider_name = planned
+                    .provider
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("planned replacement has no provider"))?;
+                let input = planned
+                    .input
+                    .ok_or_else(|| anyhow::anyhow!("planned replacement has no provider input"))?;
+                let OperationInput::Update { current, desired } = input else {
+                    bail!("planned replacement for `{}` is not an update", change.resource_id.0);
+                };
+                let restore_definition = ResourceDefinition {
+                    address: current.address.clone(),
+                    resource_type: current.resource_type.clone(),
+                    attributes: current.attributes.clone(),
+                    depends_on: current.depends_on.clone(),
+                    sensitive_attributes: current.sensitive_attributes.clone(),
+                };
+                let delete_input = OperationInput::Delete { state: current };
+                let sensitive_values = sensitive_values_from_input(&delete_input);
+                let delete_output = self
+                    .execute_provider(
+                        provider_name,
+                        ResourceOperation::Delete,
+                        delete_input,
+                    )
+                    .await
+                    .map_err(|error| {
+                        let error =
+                            redact_sensitive_values(&format!("{error:#}"), &sensitive_values);
+                        anyhow::Error::msg(error).context(format!(
+                            "failed to destroy existing resource `{}` for replacement using provider `{provider_name}`",
+                            change.resource_id.0
+                        ))
+                    })?;
+                if delete_output != OperationOutput::Delete {
+                    bail!(
+                        "provider `{provider_name}` returned an unexpected output while destroying `{}` for replacement",
+                        change.resource_id.0
+                    );
+                }
+                let state_index = resources
+                    .iter()
+                    .position(|state| state.address == change.resource_id)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "replaced resource `{}` disappeared from state",
+                            change.resource_id.0
+                        )
+                    })?;
+                resources.remove(state_index);
+                persist_state(&state_path, &resources).with_context(|| {
+                    format!(
+                        "failed to persist state after destroying `{}` for replacement",
+                        change.resource_id.0
+                    )
+                })?;
+                summary.deleted += 1;
+                on_success(&ApplyProgress {
+                    marker: "-",
+                    action: "destroyed for replacement",
+                    resource_id: change.resource_id.clone(),
+                    resource_type: change.resource_type.clone(),
+                });
+
+                let create_input = OperationInput::Create {
+                    definition: desired.clone(),
+                };
+                let sensitive_values = sensitive_values_from_input(&create_input);
+                let create_result = self
+                    .execute_provider(provider_name, ResourceOperation::Create, create_input)
+                    .await;
+                let create_output = match create_result {
+                    Ok(output) => output,
+                    Err(error) => {
+                        let error =
+                            redact_sensitive_values(&format!("{error:#}"), &sensitive_values);
+                        let restore_input = OperationInput::Create {
+                            definition: restore_definition,
+                        };
+                        let (restore_sensitive_attributes, restore_dependencies) =
+                            match &restore_input {
+                                OperationInput::Create { definition } => (
+                                    definition.sensitive_attributes.clone(),
+                                    definition.depends_on.clone(),
+                                ),
+                                _ => unreachable!("restore input is a create operation"),
+                            };
+                        let restore_sensitive_values = sensitive_values_from_input(&restore_input);
+                        let restore_result = self
+                            .execute_provider(
+                                provider_name,
+                                ResourceOperation::Create,
+                                restore_input,
+                            )
+                            .await;
+                        match restore_result {
+                            Ok(OperationOutput::Create(mut restored_state)) => {
+                                if let Err(restore_error) =
+                                    validate_operation_state(&restored_state, change)
+                                {
+                                    bail!(
+                                        "failed to create replacement for resource `{}` using provider `{provider_name}`: {error}; restoring the prior resource returned invalid state: {restore_error}; the state records its absence",
+                                        change.resource_id.0
+                                    );
+                                }
+                                restored_state.sensitive_attributes =
+                                    restore_sensitive_attributes;
+                                restored_state.depends_on = restore_dependencies;
+                                resources.push(restored_state);
+                                persist_state(&state_path, &resources).with_context(|| {
+                                    format!(
+                                        "failed to persist state while restoring resource `{}` after replacement creation failed",
+                                        change.resource_id.0
+                                    )
+                                })?;
+                                bail!(
+                                    "failed to create replacement for resource `{}` using provider `{provider_name}`: {error}; the prior resource was restored",
+                                    change.resource_id.0
+                                );
+                            }
+                            Ok(_) => bail!(
+                                "failed to create replacement for resource `{}` using provider `{provider_name}`: {error}; restoring the prior resource returned an unexpected output, and the state records its absence",
+                                change.resource_id.0
+                            ),
+                            Err(restore_error) => {
+                                let restore_error = redact_sensitive_values(
+                                    &format!("{restore_error:#}"),
+                                    &restore_sensitive_values,
+                                );
+                                bail!(
+                                    "failed to create replacement for resource `{}` using provider `{provider_name}`: {error}; restoring the prior resource also failed: {restore_error}; the state records its absence",
+                                    change.resource_id.0
+                                );
+                            }
+                        }
+                    }
+                };
+                let OperationOutput::Create(mut new_state) = create_output else {
+                    bail!(
+                        "provider `{provider_name}` returned an unexpected output while creating replacement for `{}`",
+                        change.resource_id.0
+                    );
+                };
+                validate_operation_state(&new_state, change)?;
+                new_state.sensitive_attributes = desired.sensitive_attributes.clone();
+                new_state.depends_on = desired.depends_on.clone();
+                resources.push(new_state);
+                persist_state(&state_path, &resources).with_context(|| {
+                    format!(
+                        "failed to persist state after creating replacement for `{}`",
+                        change.resource_id.0
+                    )
+                })?;
+                summary.created += 1;
+                on_success(&ApplyProgress {
+                    marker: "+",
+                    action: "recreated",
+                    resource_id: change.resource_id.clone(),
+                    resource_type: change.resource_type.clone(),
+                });
+                continue;
+            }
+
             let operation = match change.operation {
                 PlannerOperations::Create => ResourceOperation::Create,
                 PlannerOperations::Update => ResourceOperation::Update,
                 PlannerOperations::Delete => ResourceOperation::Delete,
+                PlannerOperations::Replace => unreachable!("replacements are handled above"),
                 PlannerOperations::NoOp => unreachable!("no-op changes were skipped"),
             };
             let provider_name = planned
@@ -249,9 +509,7 @@ impl Engine {
                 .ok_or_else(|| anyhow::anyhow!("planned operation has no provider input"))?;
             let sensitive_values = sensitive_values_from_input(&input);
             let desired_sensitive_attributes = match &input {
-                OperationInput::Create { definition } => {
-                    Some(definition.sensitive_attributes.clone())
-                }
+                OperationInput::Create { definition } => Some(definition.sensitive_attributes.clone()),
                 OperationInput::Update { desired, .. } => {
                     Some(desired.sensitive_attributes.clone())
                 }
@@ -259,14 +517,8 @@ impl Engine {
             };
 
             let output = self
-                .providers
-                .as_mut()
-                .and_then(|providers| providers.get_mut(provider_name))
-                .ok_or_else(|| {
-                    anyhow::anyhow!("installed provider `{provider_name}` disappeared")
-                })?
-                .instance
-                .execute(operation, input)
+                .execute_provider(provider_name, operation, input)
+                .await
                 .map_err(|error| {
                     let error = redact_sensitive_values(&format!("{error:#}"), &sensitive_values);
                     anyhow::Error::msg(error).context(format!(
@@ -280,6 +532,11 @@ impl Engine {
                     validate_operation_state(&state, change)?;
                     state.sensitive_attributes =
                         desired_sensitive_attributes.clone().unwrap_or_default();
+                    state.depends_on = desired
+                        .iter()
+                        .find(|definition| definition.address == change.resource_id)
+                        .map(|definition| definition.depends_on.clone())
+                        .unwrap_or_default();
                     resources.push(state);
                     summary.created += 1;
                 }
@@ -287,6 +544,11 @@ impl Engine {
                     validate_operation_state(&state, change)?;
                     state.sensitive_attributes =
                         desired_sensitive_attributes.clone().unwrap_or_default();
+                    state.depends_on = desired
+                        .iter()
+                        .find(|definition| definition.address == change.resource_id)
+                        .map(|definition| definition.depends_on.clone())
+                        .unwrap_or_default();
                     let state_index = resources
                         .iter()
                         .position(|state| state.address == change.resource_id)
@@ -343,14 +605,24 @@ impl Engine {
         Ok(summary)
     }
 
-    pub fn destroy(&mut self) -> Result<usize> {
-        self.destroy_with_progress(|_| {})
+    pub async fn destroy(&mut self) -> Result<usize> {
+        self.destroy_with_progress(|_| {}).await
     }
 
-    pub fn destroy_with_progress(
+    pub async fn destroy_with_progress(
+        &mut self,
+        on_success: impl FnMut(&ApplyProgress),
+    ) -> Result<usize> {
+        self.destroy_with_progress_and_status(on_success, |_| {})
+            .await
+    }
+
+    pub async fn destroy_with_progress_and_status(
         &mut self,
         mut on_success: impl FnMut(&ApplyProgress),
+        mut on_status: impl FnMut(&'static str),
     ) -> Result<usize> {
+        on_status("Planning...");
         let state_path = self.project_root.join(".strata/state.json");
         let mut resources = self.load_state()?;
         validate_state(&resources, &[])?;
@@ -358,41 +630,93 @@ impl Engine {
             return Ok(0);
         }
 
-        self.load_providers()?;
+        self.load_providers().await?;
         let plan = Planner.plan(&[], &resources);
-        let plan = self.execution_plan(&[], &resources, plan)?;
+        let destruction_order = dependency_order(
+            resources
+                .iter()
+                .map(|state| (&state.address, state.depends_on.as_slice())),
+        )?;
+        let order_index = destruction_order
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.0.as_str(), index))
+            .collect::<BTreeMap<_, _>>();
+        let mut changes = plan.changes;
+        changes.sort_by_key(|change| {
+            order_index
+                .get(change.resource_id.0.as_str())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        on_status("Destroying...");
         let mut deleted = 0;
+        let mut failures = Vec::new();
 
-        for planned in plan.changes {
-            let change = &planned.change;
-            let provider_name = planned
-                .provider
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("planned delete has no provider"))?;
-            let input = planned
-                .input
-                .ok_or_else(|| anyhow::anyhow!("planned delete has no provider input"))?;
-            let sensitive_values = sensitive_values_from_input(&input);
-            let output = self
+        for change in changes {
+            if let Some(dependent) = resources.iter().find(|state| {
+                state
+                    .depends_on
+                    .iter()
+                    .any(|dependency| dependency == &change.resource_id)
+            }) {
+                failures.push(format!(
+                    "{}: not destroyed because dependent resource {} remains managed",
+                    change.resource_id.0, dependent.address.0
+                ));
+                continue;
+            }
+            let provider_name = match self
                 .providers
-                .as_mut()
-                .and_then(|providers| providers.get_mut(provider_name))
-                .ok_or_else(|| anyhow::anyhow!("installed provider `{provider_name}` disappeared"))?
-                .instance
-                .execute(ResourceOperation::Delete, input)
-                .map_err(|error| {
-                    let error = redact_sensitive_values(&format!("{error:#}"), &sensitive_values);
-                    anyhow::Error::msg(error).context(format!(
-                        "failed to destroy resource `{}` using provider `{provider_name}`",
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("providers were not loaded to destroy resources"))
+                .and_then(|providers| provider_for_type(providers, &change.resource_type))
+            {
+                Ok(provider_name) => provider_name,
+                Err(error) => {
+                    failures.push(format!(
+                        "{}: failed to find a provider for destruction: {error:#}",
                         change.resource_id.0
-                    ))
-                })?;
+                    ));
+                    continue;
+                }
+            };
+            let state = match resources
+                .iter()
+                .find(|state| state.address == change.resource_id)
+            {
+                Some(state) => state.clone(),
+                None => {
+                    failures.push(format!(
+                        "{}: resource disappeared from state before destruction",
+                        change.resource_id.0
+                    ));
+                    continue;
+                }
+            };
+            let input = OperationInput::Delete { state };
+            let sensitive_values = sensitive_values_from_input(&input);
+            let output = match self
+                .execute_provider(&provider_name, ResourceOperation::Delete, input)
+                .await
+            {
+                Ok(output) => output,
+                Err(error) => {
+                    let error = redact_sensitive_values(&format!("{error:#}"), &sensitive_values);
+                    failures.push(format!(
+                        "{}: failed to destroy using provider {provider_name}: {error:#}",
+                        change.resource_id.0
+                    ));
+                    continue;
+                }
+            };
 
             if output != OperationOutput::Delete {
-                bail!(
-                    "provider `{provider_name}` returned an unexpected output for deleting resource `{}`",
-                    change.resource_id.0
-                );
+                failures.push(format!(
+                    "{}: provider `{provider_name}` returned an unexpected output for delete",
+                    change.resource_id.0,
+                ));
+                continue;
             }
             let state_index = resources
                 .iter()
@@ -419,7 +743,76 @@ impl Engine {
             });
         }
 
+        if !failures.is_empty() {
+            bail!(
+                "destroy partially completed: {deleted} of {} resources destroyed; {} failure(s):\n{}",
+                deleted + failures.len(),
+                failures.len(),
+                failures
+                    .iter()
+                    .map(|failure| format!("  - {failure}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+        }
         Ok(deleted)
+    }
+
+    async fn execute_provider(
+        &mut self,
+        provider_name: &str,
+        operation: ResourceOperation,
+        input: OperationInput,
+    ) -> Result<OperationOutput> {
+        let mut instance = self
+            .providers
+            .as_mut()
+            .and_then(|providers| providers.get_mut(provider_name))
+            .ok_or_else(|| anyhow::anyhow!("installed provider `{provider_name}` disappeared"))?
+            .instance
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("provider `{provider_name}` is already executing"))?;
+        let (returned_instance, result) = tokio::task::spawn_blocking(move || {
+            let result = instance.execute(operation, input);
+            (instance, result)
+        })
+        .await
+        .context("provider operation task failed")?;
+        self.providers
+            .as_mut()
+            .and_then(|providers| providers.get_mut(provider_name))
+            .ok_or_else(|| anyhow::anyhow!("installed provider `{provider_name}` disappeared"))?
+            .instance = Some(returned_instance);
+        result
+    }
+
+    async fn provider_requires_replacement(
+        &mut self,
+        provider_name: &str,
+        current: ResourceState,
+        desired: ResourceDefinition,
+    ) -> Result<bool> {
+        let provider = self
+            .providers
+            .as_mut()
+            .and_then(|providers| providers.get_mut(provider_name))
+            .ok_or_else(|| anyhow::anyhow!("installed provider `{provider_name}` disappeared"))?;
+        let mut instance = provider
+            .instance
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("provider `{provider_name}` is already executing"))?;
+        let (returned_instance, result) = tokio::task::spawn_blocking(move || {
+            let result = instance.requires_replacement(&current, &desired);
+            (instance, result)
+        })
+        .await
+        .context("provider planning task failed")?;
+        self.providers
+            .as_mut()
+            .and_then(|providers| providers.get_mut(provider_name))
+            .ok_or_else(|| anyhow::anyhow!("installed provider `{provider_name}` disappeared"))?
+            .instance = Some(returned_instance);
+        result
     }
 
     fn execution_plan(
@@ -461,7 +854,7 @@ impl Engine {
                         })?
                         .clone(),
                 },
-                PlannerOperations::Update => OperationInput::Update {
+                PlannerOperations::Update | PlannerOperations::Replace => OperationInput::Update {
                     current: current_state
                         .ok_or_else(|| {
                             anyhow::anyhow!(
@@ -502,14 +895,102 @@ impl Engine {
         Ok(ExecutionPlan { changes })
     }
 
-    fn planning_inputs(&mut self) -> Result<(Vec<ResourceDefinition>, Vec<ResourceState>, Plan)> {
-        let desired = self.parse_configuration()?;
+    async fn planning_inputs(
+        &mut self,
+    ) -> Result<(Vec<ResourceDefinition>, Vec<ResourceState>, Plan)> {
+        let desired = self.parse_configuration().await?;
         let resources = self.load_state()?;
 
         validate_state(&resources, &desired)?;
-        let plan = Planner.plan(&desired, &resources);
+        let mut plan = Planner.plan(&desired, &resources);
+        for change in &mut plan.changes {
+            if change.operation != PlannerOperations::Update {
+                continue;
+            }
+            let Some(provider_name) = self
+                .providers
+                .as_ref()
+                .map(|providers| provider_for_type(providers, &change.resource_type))
+                .transpose()?
+            else {
+                continue;
+            };
+            let current = resources
+                .iter()
+                .find(|state| state.address == change.resource_id)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "planned update for resource `{}` has no current state",
+                        change.resource_id.0
+                    )
+                })?;
+            let definition = desired
+                .iter()
+                .find(|definition| definition.address == change.resource_id)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "planned update for resource `{}` has no desired definition",
+                        change.resource_id.0
+                    )
+                })?;
+            let schema_requires_replacement = self
+                .providers
+                .as_ref()
+                .and_then(|providers| providers.get(&provider_name))
+                .and_then(|provider| {
+                    provider
+                        .schema
+                        .resource_schemas
+                        .get(&change.resource_type.0)
+                })
+                .is_some_and(|schema| {
+                    change.attribute_changes.iter().any(|attribute_change| {
+                        schema
+                            .attributes
+                            .get(&attribute_change.name)
+                            .is_some_and(|attribute| attribute.requires_replace)
+                    })
+                });
+            let requires_replacement = if schema_requires_replacement {
+                true
+            } else {
+                self.provider_requires_replacement(&provider_name, current, definition)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to determine whether resource `{}` requires replacement",
+                            change.resource_id.0
+                        )
+                    })?
+            };
+            if requires_replacement {
+                change.operation = PlannerOperations::Replace;
+            }
+        }
 
         Ok((desired, resources, plan))
+    }
+
+    pub async fn shutdown_providers(&mut self) -> Result<()> {
+        let Some(providers) = self.providers.as_mut() else {
+            return Ok(());
+        };
+        let mut errors = Vec::new();
+        for (name, provider) in providers {
+            let Some(instance) = provider.instance.as_mut() else {
+                errors.push(format!("{name}: provider instance is unavailable"));
+                continue;
+            };
+            if let Err(error) = instance.shutdown().await {
+                errors.push(format!("{name}: {error:#}"));
+            }
+        }
+        if !errors.is_empty() {
+            bail!("failed to shut down providers: {}", errors.join("; "));
+        }
+        Ok(())
     }
 
     fn load_state(&self) -> Result<Vec<ResourceState>> {
@@ -527,23 +1008,126 @@ impl Engine {
             );
         }
 
+        if state.resources.iter().any(|resource| {
+            resource
+                .sensitive_attributes
+                .iter()
+                .any(|name| resource.attributes.contains_key(name))
+        }) {
+            persist_state(&state_path, &state.resources)
+                .context("failed to remove sensitive values from persisted state")?;
+        }
+
         Ok(state.resources)
     }
 }
 
 #[derive(Deserialize, Serialize)]
-struct StateFile {
+pub struct StateFile {
     version: u32,
     #[serde(default)]
     resources: Vec<ResourceState>,
 }
 
-struct InstalledProvider {
+pub struct InstalledProvider {
     schema: ProviderSchema,
-    instance: Box<dyn ProviderOperations>,
+    instance: Option<Box<dyn ProviderOperations + Send>>,
 }
 
-fn detect_providers(
+#[derive(Serialize, Deserialize)]
+pub struct ProviderInfo {
+    pub address: ProviderAddress,
+    pub version: String,
+}
+
+fn list_providers(root: &Path) -> Result<Vec<ProviderInfo>> {
+    let providers_dir = root.join(".strata/providers");
+    if providers_dir.exists() && !providers_dir.is_dir() {
+        bail!(
+            "provider installation path `{}` is not a directory",
+            providers_dir.display()
+        );
+    }
+
+    let mut providers = Vec::new();
+    if providers_dir.is_dir() {
+        let mut provider_dirs = fs::read_dir(&providers_dir)
+            .with_context(|| format!("failed to read `{}`", providers_dir.display()))?
+            .map(|entry| {
+                entry.map(|entry| entry.path()).with_context(|| {
+                    format!("failed to read an entry in `{}`", providers_dir.display())
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        provider_dirs.retain(|path| path.is_dir());
+        provider_dirs.sort();
+
+        for provider_dir in provider_dirs {
+            let manifest_path = provider_dir.join("manifest.toml");
+            let manifest = Manifest::from_file(&manifest_path).with_context(|| {
+                format!(
+                    "failed to load provider manifest `{}`",
+                    manifest_path.display()
+                )
+            })?;
+            manifest.validate().with_context(|| {
+                format!("invalid provider manifest `{}`", manifest_path.display())
+            })?;
+            if !provider_dir.join("provider.wasm").is_file() {
+                bail!(
+                    "provider component `{}` is missing `provider.wasm`",
+                    provider_dir.display()
+                );
+            }
+
+            providers.push(ProviderInfo {
+                address: manifest.address,
+                version: manifest.version,
+            });
+        }
+    }
+
+    let mut seen_executables = std::collections::BTreeSet::new();
+    for terraform_root in terraform_provider_roots(root) {
+        for installation in discover_providers(&terraform_root).with_context(|| {
+            format!(
+                "failed to discover Terraform providers in `{}`",
+                terraform_root.display()
+            )
+        })? {
+            let executable = fs::canonicalize(&installation.executable).with_context(|| {
+                format!(
+                    "failed to resolve Terraform provider `{}`",
+                    installation.executable.display()
+                )
+            })?;
+            if seen_executables.insert(executable) {
+                providers.push(ProviderInfo {
+                    address: installation.address,
+                    version: installation.version,
+                });
+            }
+        }
+    }
+
+    providers.sort_by(|left, right| {
+        (&left.address, &left.version).cmp(&(&right.address, &right.version))
+    });
+    Ok(providers)
+}
+
+fn terraform_provider_roots(root: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![
+        root.join(".terraform/providers"),
+        root.join(".strata/terraform-providers"),
+    ];
+    if let Some(paths) = std::env::var_os("STRATA_TERRAFORM_PROVIDER_DIRS") {
+        roots.extend(std::env::split_paths(&paths));
+    }
+    roots
+}
+
+async fn detect_providers(
     root: &Path,
 ) -> Result<(Option<ProviderRuntime>, BTreeMap<String, InstalledProvider>)> {
     let providers_dir = root.join(".strata/providers");
@@ -575,7 +1159,7 @@ fn detect_providers(
                 let provider = Provider::from_dir(&provider_dir, root).with_context(|| {
                     format!("failed to load provider from `{}`", provider_dir.display())
                 })?;
-                let provider_name = provider.manifest.name.clone();
+                let provider_name = provider.manifest.address.name.clone();
                 let mut instance = runtime
                     .instantiate(provider)
                     .with_context(|| format!("failed to instantiate provider `{provider_name}`"))?;
@@ -591,7 +1175,7 @@ fn detect_providers(
                         provider_name.clone(),
                         InstalledProvider {
                             schema,
-                            instance: Box::new(instance),
+                            instance: Some(Box::new(instance)),
                         },
                     )
                     .is_some()
@@ -603,13 +1187,6 @@ fn detect_providers(
         }
     }
 
-    let mut terraform_roots = vec![
-        root.join(".terraform/providers"),
-        root.join(".strata/terraform-providers"),
-    ];
-    if let Some(paths) = std::env::var_os("STRATA_TERRAFORM_PROVIDER_DIRS") {
-        terraform_roots.extend(std::env::split_paths(&paths));
-    }
     let terraform_configs = match std::env::var("STRATA_TERRAFORM_PROVIDER_CONFIGS") {
         Ok(contents) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&contents)
             .context("STRATA_TERRAFORM_PROVIDER_CONFIGS must be a JSON object keyed by provider source or name")?,
@@ -620,7 +1197,8 @@ fn detect_providers(
     };
     let mut used_terraform_configs = std::collections::BTreeSet::new();
     let mut seen_executables = std::collections::BTreeSet::new();
-    for terraform_root in terraform_roots {
+    let mut terraform_launches = JoinSet::new();
+    for terraform_root in terraform_provider_roots(root) {
         if !terraform_root.exists() {
             continue;
         }
@@ -639,29 +1217,23 @@ fn detect_providers(
             if !seen_executables.insert(executable) {
                 continue;
             }
-            let source_config = terraform_configs.get(&installation.source);
-            let name_config = terraform_configs.get(&installation.name);
-            if installation.source != installation.name
-                && source_config.is_some()
-                && name_config.is_some()
-            {
-                bail!(
-                    "Terraform provider `{}` has configuration entries for both its source and name",
-                    installation.source
-                );
-            }
+            let source = installation.address.to_string();
+            let name = &installation.address.name;
+
+            let source_config = terraform_configs.get(&source);
+            let name_config = terraform_configs.get(name);
             let (config_key, provider_config) = match source_config.or(name_config) {
                 Some(config) => {
                     if !config.is_object() {
                         bail!(
                             "Terraform provider configuration for `{}` must be a JSON object",
-                            installation.source
+                            format!("{}/{}", installation.address.author, installation.address.name)
                         );
                     }
                     let key = if source_config.is_some() {
-                        installation.source.as_str()
+                        &installation.address.to_string()
                     } else {
-                        installation.name.as_str()
+                        installation.address.name.as_str()
                     };
                     (Some(key.to_owned()), config.clone())
                 }
@@ -670,46 +1242,51 @@ fn detect_providers(
             if let Some(config_key) = config_key {
                 used_terraform_configs.insert(config_key);
             }
-            let mut instance = TerraformProviderInstance::launch_with_config(
-                installation.clone(),
-                provider_config,
-            )
-            .with_context(|| {
-                format!(
-                    "failed to launch Terraform provider `{}`",
-                    installation.source
+            let version = installation.version.clone();
+            terraform_launches.spawn(async move {
+                let mut instance = TerraformProviderInstance::launch_with_config_deferred(
+                    installation,
+                    provider_config,
                 )
-            })?;
-            let startup_diagnostics = instance.take_diagnostics();
-            if !startup_diagnostics.is_empty() {
-                tracing::warn!(
-                    provider = %installation.source,
-                    diagnostic_count = startup_diagnostics.len(),
-                    "Terraform provider returned startup warnings"
-                );
-            }
-            let schema = instance.schema().clone();
-            let provider_key = format!(
-                "terraform:{}@{}",
-                installation.source,
-                if installation.version.is_empty() {
-                    "unknown"
-                } else {
-                    &installation.version
-                }
+                .await
+                .with_context(|| format!("failed to launch Terraform provider `{source}`"))?;
+                let startup_diagnostics = instance.take_diagnostics();
+                Ok::<_, anyhow::Error>((source, version, instance, startup_diagnostics))
+            });
+        }
+    }
+
+    while let Some(result) = terraform_launches.join_next().await {
+        let (source, version, instance, startup_diagnostics) =
+            result.context("Terraform provider startup task failed")??;
+        if !startup_diagnostics.is_empty() {
+            tracing::warn!(
+                provider = %source,
+                diagnostic_count = startup_diagnostics.len(),
+                "Terraform provider returned startup warnings"
             );
-            if providers
-                .insert(
-                    provider_key.clone(),
-                    InstalledProvider {
-                        schema,
-                        instance: Box::new(instance),
-                    },
-                )
-                .is_some()
-            {
-                bail!("multiple installed providers have the identity `{provider_key}`");
+        }
+        let schema = instance.schema().clone();
+        let provider_key = format!(
+            "terraform:{}@{}",
+            source,
+            if version.is_empty() {
+                "unknown"
+            } else {
+                &version
             }
+        );
+        if providers
+            .insert(
+                provider_key.clone(),
+                InstalledProvider {
+                    schema,
+                    instance: Some(Box::new(instance)),
+                },
+            )
+            .is_some()
+        {
+            bail!("multiple installed providers have the identity `{provider_key}`");
         }
     }
     if let Some(unused_config) = terraform_configs
@@ -728,25 +1305,72 @@ fn provider_for_type(
     providers: &BTreeMap<String, InstalledProvider>,
     resource_type: &ResourceType,
 ) -> Result<String> {
-    let mut matches = providers.iter().filter(|(_, provider)| {
-        provider
-            .schema
-            .resource_schemas
-            .contains_key(&resource_type.0)
-    });
-    let (name, _) = matches.next().ok_or_else(|| {
-        anyhow::anyhow!(
+    let matches = providers
+        .iter()
+        .filter(|(_, provider)| {
+            provider
+                .schema
+                .resource_schemas
+                .contains_key(&resource_type.0)
+        })
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+
+    match preferred_provider_name(&matches) {
+        Some(name) => Ok(name.to_owned()),
+        None if matches.is_empty() => bail!(
             "no installed provider supports resource type `{}`",
             resource_type.0
-        )
-    })?;
-    if matches.next().is_some() {
-        bail!(
+        ),
+        None => bail!(
             "resource type `{}` is supported by multiple installed providers",
             resource_type.0
-        );
+        ),
     }
-    Ok(name.clone())
+}
+
+fn provider_schemas_for_configuration(
+    mut schemas: BTreeMap<String, ProviderSchema>,
+) -> BTreeMap<String, ProviderSchema> {
+    let mut providers_by_resource = BTreeMap::<String, Vec<String>>::new();
+    for (provider_name, schema) in &schemas {
+        for resource_type in schema.resource_schemas.keys() {
+            providers_by_resource
+                .entry(resource_type.clone())
+                .or_default()
+                .push(provider_name.clone());
+        }
+    }
+
+    for (resource_type, provider_names) in providers_by_resource {
+        if let Some(preferred) = preferred_provider_name(&provider_names).map(str::to_owned) {
+            for provider_name in provider_names {
+                if provider_name != preferred
+                    && let Some(schema) = schemas.get_mut(&provider_name)
+                {
+                    schema.resource_schemas.remove(&resource_type);
+                }
+            }
+        }
+    }
+
+    schemas
+}
+
+fn preferred_provider_name(provider_names: &[String]) -> Option<&str> {
+    match provider_names {
+        [provider_name] => Some(provider_name),
+        _ => {
+            let terraform_providers = provider_names
+                .iter()
+                .filter(|provider_name| provider_name.starts_with("terraform:"))
+                .collect::<Vec<_>>();
+            match terraform_providers.as_slice() {
+                [provider_name] => Some(provider_name),
+                _ => None,
+            }
+        }
+    }
 }
 
 fn sensitive_values_from_input(input: &OperationInput) -> Vec<String> {
@@ -832,8 +1456,91 @@ fn validate_state(resources: &[ResourceState], desired: &[ResourceDefinition]) -
                 definition.address.0
             );
         }
+        for dependency in &definition.depends_on {
+            if dependency == &definition.address {
+                bail!("resource `{}` cannot depend on itself", definition.address.0);
+            }
+            if !desired
+                .iter()
+                .any(|candidate| candidate.address == *dependency)
+            {
+                bail!(
+                    "resource `{}` depends on unknown resource `{}`",
+                    definition.address.0,
+                    dependency.0
+                );
+            }
+        }
     }
+    dependency_order(
+        resources
+            .iter()
+            .map(|state| (&state.address, state.depends_on.as_slice())),
+    )?;
+    dependency_order(
+        desired
+            .iter()
+            .map(|definition| (&definition.address, definition.depends_on.as_slice())),
+    )?;
     Ok(())
+}
+
+fn dependency_order<'a>(
+    resources: impl IntoIterator<Item = (&'a strata_core::resource::ResourceId, &'a [strata_core::resource::ResourceId])>,
+) -> Result<Vec<strata_core::resource::ResourceId>> {
+    let entries = resources
+        .into_iter()
+        .map(|(address, dependencies)| (address.clone(), dependencies.to_vec()))
+        .collect::<Vec<_>>();
+    let indices = entries
+        .iter()
+        .enumerate()
+        .map(|(index, (address, _))| (address.0.as_str(), index))
+        .collect::<BTreeMap<_, _>>();
+    let mut dependents_remaining = vec![0usize; entries.len()];
+    let mut dependencies_by_index = vec![Vec::new(); entries.len()];
+
+    for (index, (_, dependencies)) in entries.iter().enumerate() {
+        let mut seen = std::collections::BTreeSet::new();
+        for dependency in dependencies {
+            if !seen.insert(dependency.0.as_str()) {
+                continue;
+            }
+            if let Some(dependency_index) = indices.get(dependency.0.as_str()) {
+                dependents_remaining[*dependency_index] += 1;
+                dependencies_by_index[index].push(*dependency_index);
+            }
+        }
+    }
+
+    let mut ready = std::collections::VecDeque::new();
+    for (index, count) in dependents_remaining.iter().enumerate() {
+        if *count == 0 {
+            ready.push_back(index);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(entries.len());
+    while let Some(index) = ready.pop_front() {
+        ordered.push(entries[index].0.clone());
+        for dependency_index in &dependencies_by_index[index] {
+            dependents_remaining[*dependency_index] -= 1;
+            if dependents_remaining[*dependency_index] == 0 {
+                ready.push_back(*dependency_index);
+            }
+        }
+    }
+    if ordered.len() != entries.len() {
+        let cycle_members = entries
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| dependents_remaining[*index] > 0)
+            .map(|(_, (address, _))| address.0.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!("resource dependency cycle detected among: {cycle_members}");
+    }
+    Ok(ordered)
 }
 
 fn validate_operation_state(state: &ResourceState, change: &PlannedResourceChange) -> Result<()> {
@@ -852,9 +1559,19 @@ fn validate_operation_state(state: &ResourceState, change: &PlannedResourceChang
 fn persist_state(path: &Path, resources: &[ResourceState]) -> Result<()> {
     static NEXT_TEMP_FILE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+    let resources = resources
+        .iter()
+        .cloned()
+        .map(|mut resource| {
+            for name in &resource.sensitive_attributes {
+                resource.attributes.remove(name);
+            }
+            resource
+        })
+        .collect();
     let contents = serde_json::to_vec_pretty(&StateFile {
         version: 1,
-        resources: resources.to_vec(),
+        resources,
     })
     .context("failed to serialize updated state")?;
     let temp_path = path.with_file_name(format!(
@@ -904,629 +1621,5 @@ pub enum EngineError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::{
-        path::PathBuf,
-        sync::{Arc, Mutex},
-    };
-    use strata_core::resource::{ResourceId, ResourceType};
-
-    static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
-
-    struct TestProject(PathBuf);
-
-    impl TestProject {
-        fn new() -> Self {
-            let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("strata-engine-test-{}-{id}", std::process::id()));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TestProject {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
-
-    #[derive(Clone)]
-    struct MockProvider {
-        calls: Arc<Mutex<Vec<(ResourceOperation, String)>>>,
-        fail_on: Option<String>,
-    }
-
-    impl ProviderOperations for MockProvider {
-        fn execute(
-            &mut self,
-            operation: ResourceOperation,
-            input: OperationInput,
-        ) -> Result<OperationOutput> {
-            let address = match &input {
-                OperationInput::Create { definition } => definition.address.0.clone(),
-                OperationInput::Update { desired, .. } => desired.address.0.clone(),
-                OperationInput::Delete { state } => state.address.0.clone(),
-                OperationInput::Read { address } => address.0.clone(),
-            };
-            self.calls
-                .lock()
-                .unwrap()
-                .push((operation, address.clone()));
-            if self.fail_on.as_deref() == Some(address.as_str()) {
-                let sensitive_value = match &input {
-                    OperationInput::Create { definition } => definition
-                        .sensitive_attributes
-                        .iter()
-                        .find_map(|name| definition.attributes.get(name)),
-                    OperationInput::Update { desired, .. } => desired
-                        .sensitive_attributes
-                        .iter()
-                        .find_map(|name| desired.attributes.get(name)),
-                    OperationInput::Delete { state } => state
-                        .sensitive_attributes
-                        .iter()
-                        .find_map(|name| state.attributes.get(name)),
-                    OperationInput::Read { .. } => None,
-                };
-                if let Some(value) = sensitive_value {
-                    bail!("mock provider failure: {value}");
-                }
-                bail!("mock provider failure");
-            }
-
-            match (operation, input) {
-                (ResourceOperation::Create, OperationInput::Create { definition }) => {
-                    let mut attributes = definition.attributes;
-                    attributes.insert("provider_result".to_owned(), serde_json::json!("created"));
-                    Ok(OperationOutput::Create(ResourceState {
-                        address: definition.address,
-                        resource_type: definition.resource_type,
-                        attributes,
-                        sensitive_attributes: definition.sensitive_attributes,
-                        provider_metadata: Default::default(),
-                    }))
-                }
-                (ResourceOperation::Update, OperationInput::Update { desired, .. }) => {
-                    let mut attributes = desired.attributes;
-                    attributes.insert("provider_result".to_owned(), serde_json::json!("updated"));
-                    Ok(OperationOutput::Update(ResourceState {
-                        address: desired.address,
-                        resource_type: desired.resource_type,
-                        attributes,
-                        sensitive_attributes: desired.sensitive_attributes,
-                        provider_metadata: Default::default(),
-                    }))
-                }
-                (ResourceOperation::Delete, OperationInput::Delete { .. }) => {
-                    Ok(OperationOutput::Delete)
-                }
-                _ => bail!("unexpected mock operation input"),
-            }
-        }
-    }
-
-    fn apply_test_engine(
-        project: &TestProject,
-        configuration: &str,
-        resources: Vec<ResourceState>,
-        fail_on: Option<&str>,
-    ) -> (Engine, Arc<Mutex<Vec<(ResourceOperation, String)>>>) {
-        fs::create_dir_all(project.0.join(".strata")).unwrap();
-        fs::write(project.0.join("main.strata"), configuration).unwrap();
-        fs::write(
-            project.0.join(".strata/state.json"),
-            serde_json::to_string(&StateFile {
-                version: 1,
-                resources,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-
-        let schema: ProviderSchema = serde_json::from_value(serde_json::json!({
-            "resource_schemas": {
-                "thing": {
-                    "attributes": {
-                        "value": {"type": "string", "required": true}
-                    }
-                }
-            }
-        }))
-        .unwrap();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let provider = InstalledProvider {
-            schema: schema.clone(),
-            instance: Box::new(MockProvider {
-                calls: calls.clone(),
-                fail_on: fail_on.map(str::to_owned),
-            }),
-        };
-        let engine = Engine {
-            config_engine: StarlarkEngine::with_root_and_providers(
-                &project.0,
-                BTreeMap::from([("test".to_owned(), schema)]),
-            ),
-            project_root: fs::canonicalize(&project.0).unwrap(),
-            providers: Some(BTreeMap::from([("test".to_owned(), provider)])),
-            _provider_runtime: None,
-            discover_providers: false,
-        };
-
-        (engine, calls)
-    }
-
-    fn resource_state(address: &str, value: &str) -> ResourceState {
-        ResourceState {
-            address: ResourceId(address.to_owned()),
-            resource_type: ResourceType("thing".to_owned()),
-            attributes: serde_json::from_value(serde_json::json!({"value": value})).unwrap(),
-            sensitive_attributes: Default::default(),
-            provider_metadata: Default::default(),
-        }
-    }
-
-    fn resource_state_with_result(address: &str, value: &str, result: &str) -> ResourceState {
-        let mut state = resource_state(address, value);
-        state
-            .attributes
-            .insert("provider_result".to_owned(), serde_json::json!(result));
-        state
-    }
-
-    fn persisted_resources(project: &TestProject) -> Vec<ResourceState> {
-        let state: StateFile =
-            serde_json::from_slice(&fs::read(project.0.join(".strata/state.json")).unwrap())
-                .unwrap();
-        state.resources
-    }
-
-    #[test]
-    fn parse_configuration_returns_resource_definitions() {
-        let project = TestProject::new();
-        fs::write(
-            project.0.join("main.strata"),
-            r#"resource("bucket", "demo", {"name": "demo-bucket"})"#,
-        )
-        .unwrap();
-        let providers = BTreeMap::from([(
-            "storage".to_owned(),
-            serde_json::from_value(serde_json::json!({
-                "resource_schemas": {
-                    "bucket": {
-                        "attributes": {
-                            "name": {"type": "string", "required": true}
-                        }
-                    }
-                }
-            }))
-            .unwrap(),
-        )]);
-        let mut engine = Engine {
-            config_engine: StarlarkEngine::with_root_and_providers(&project.0, providers),
-            project_root: project.0.clone(),
-            providers: None,
-            _provider_runtime: None,
-            discover_providers: false,
-        };
-
-        let desired_state = engine.parse_configuration().unwrap();
-
-        assert_eq!(desired_state.len(), 1);
-        assert_eq!(
-            desired_state[0].address,
-            ResourceId("bucket.demo".to_owned())
-        );
-        assert_eq!(
-            desired_state[0].resource_type,
-            ResourceType("bucket".to_owned())
-        );
-        assert_eq!(
-            desired_state[0].attributes["name"],
-            serde_json::json!("demo-bucket")
-        );
-    }
-
-    #[test]
-    fn provider_discovery_returns_empty_when_no_providers_are_installed() {
-        let project = TestProject::new();
-
-        assert!(detect_providers(&project.0).unwrap().1.is_empty());
-    }
-
-    #[test]
-    fn engine_creation_defers_provider_instantiation_until_configuration_is_parsed() {
-        let project = TestProject::new();
-        let provider_dir = project.0.join(".strata/providers/unused");
-        fs::create_dir_all(&provider_dir).unwrap();
-        fs::write(
-            provider_dir.join("manifest.toml"),
-            r#"
-name = "unused"
-version = "0.1.0"
-api_version = "0.1.0"
-
-[capabilities]
-filesystem = false
-network = false
-environment = false
-process = false
-"#,
-        )
-        .unwrap();
-        fs::write(provider_dir.join("provider.wasm"), "not wasm").unwrap();
-        fs::write(project.0.join("main.strata"), "").unwrap();
-
-        let mut engine = Engine::from_project_root(&project.0).unwrap();
-
-        assert!(engine.providers.is_none());
-        assert!(!provider_dir.join("data").exists());
-        let error = engine.parse_configuration().unwrap_err();
-        assert!(format!("{error:#}").contains("failed to compile provider WASM"));
-        assert!(provider_dir.join("data").exists());
-    }
-
-    #[test]
-    fn plan_uses_desired_configuration_and_current_state() {
-        let project = TestProject::new();
-        fs::create_dir_all(project.0.join(".strata")).unwrap();
-        fs::write(
-            project.0.join("main.strata"),
-            r#"resource("bucket", "demo", {"name": "new"})"#,
-        )
-        .unwrap();
-        fs::write(
-            project.0.join(".strata/state.json"),
-            serde_json::json!({
-                "version": 1,
-                "resources": [
-                    {
-                        "address": "bucket.demo",
-                        "resource_type": "bucket",
-                        "attributes": {"name": "old"}
-                    },
-                    {
-                        "address": "bucket.old",
-                        "resource_type": "bucket",
-                        "attributes": {"name": "stale"}
-                    }
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let providers = BTreeMap::from([(
-            "storage".to_owned(),
-            serde_json::from_value(serde_json::json!({
-                "resource_schemas": {
-                    "bucket": {
-                        "attributes": {
-                            "name": {"type": "string", "required": true}
-                        }
-                    }
-                }
-            }))
-            .unwrap(),
-        )]);
-        let mut engine = Engine {
-            config_engine: StarlarkEngine::with_root_and_providers(&project.0, providers),
-            project_root: project.0.clone(),
-            providers: None,
-            _provider_runtime: None,
-            discover_providers: false,
-        };
-
-        let plan = engine.plan().unwrap();
-
-        assert_eq!(plan.changes.len(), 2);
-        assert_eq!(
-            plan.changes[0].operation,
-            strata_planner::PlannerOperations::Update
-        );
-        assert_eq!(
-            plan.changes[0].attribute_changes[0].current,
-            Some(serde_json::json!("old"))
-        );
-        assert_eq!(
-            plan.changes[0].attribute_changes[0].desired,
-            Some(serde_json::json!("new"))
-        );
-        assert_eq!(
-            plan.changes[1].operation,
-            strata_planner::PlannerOperations::Delete
-        );
-        assert_eq!(plan.changes[1].resource_id.0, "bucket.old");
-    }
-
-    #[test]
-    fn plan_handles_initialized_project_with_no_resources() {
-        let project = TestProject::new();
-        fs::create_dir_all(project.0.join(".strata")).unwrap();
-        fs::write(project.0.join("main.strata"), "").unwrap();
-        fs::write(project.0.join(".strata/state.json"), r#"{"version":1}"#).unwrap();
-        let mut engine = Engine {
-            config_engine: StarlarkEngine::with_root(&project.0),
-            project_root: project.0.clone(),
-            providers: None,
-            _provider_runtime: None,
-            discover_providers: false,
-        };
-
-        let plan = engine.plan().unwrap();
-
-        assert!(plan.changes.is_empty());
-    }
-
-    #[test]
-    fn apply_creates_resource_and_persists_provider_state() {
-        let project = TestProject::new();
-        let (mut engine, calls) = apply_test_engine(
-            &project,
-            r#"resource("thing", "created", {"value": "new"})"#,
-            Vec::new(),
-            None,
-        );
-
-        assert_eq!(engine.plan().unwrap().changes.len(), 1);
-        let summary = engine.apply().unwrap();
-
-        assert_eq!(summary.created, 1);
-        assert_eq!(
-            persisted_resources(&project),
-            vec![resource_state_with_result(
-                "thing.created",
-                "new",
-                "created"
-            )]
-        );
-        assert_eq!(
-            *calls.lock().unwrap(),
-            vec![(ResourceOperation::Create, "thing.created".to_owned())]
-        );
-    }
-
-    #[test]
-    fn apply_passes_sensitive_values_to_provider_and_persists_metadata() {
-        let project = TestProject::new();
-        let expected = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-        let configuration = r#"
-resource("thing", "secret", {
-    "value": "prefix-" + secret("CARGO_MANIFEST_DIR"),
-})
-"#;
-        let (mut engine, calls) = apply_test_engine(&project, configuration, vec![], None);
-
-        engine.apply().unwrap();
-
-        assert_eq!(
-            calls.lock().unwrap().as_slice(),
-            &[(ResourceOperation::Create, "thing.secret".to_owned())]
-        );
-        let state = persisted_resources(&project);
-        assert!(
-            state.len() == 1
-                && state[0].attributes["value"] == format!("prefix-{expected}")
-                && state[0].sensitive_attributes.contains("value"),
-            "provider did not receive and persist the original sensitive value"
-        );
-        assert!(
-            !format!("{:?}", state[0]).contains(&expected),
-            "resource state debug output exposed a sensitive value"
-        );
-    }
-
-    #[test]
-    fn apply_redacts_sensitive_values_from_provider_errors() {
-        let project = TestProject::new();
-        let expected = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-        let configuration = r#"
-resource("thing", "secret", {
-    "value": "prefix-" + secret("CARGO_MANIFEST_DIR"),
-})
-"#;
-        let (mut engine, _) =
-            apply_test_engine(&project, configuration, vec![], Some("thing.secret"));
-
-        let error = engine.apply().unwrap_err();
-        let message = format!("{error:#}");
-
-        assert!(message.contains("failed to execute Create"));
-        assert!(message.contains("thing.secret"));
-        assert!(
-            !message.contains(&expected),
-            "provider error exposed a sensitive value"
-        );
-        assert!(persisted_resources(&project).is_empty());
-    }
-
-    #[test]
-    fn apply_persists_sensitivity_metadata_for_noop_resources() {
-        let project = TestProject::new();
-        let expected = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-        let configuration = r#"
-resource("thing", "same", {
-    "value": secret("CARGO_MANIFEST_DIR"),
-})
-"#;
-        let (mut engine, calls) = apply_test_engine(
-            &project,
-            configuration,
-            vec![resource_state("thing.same", &expected)],
-            None,
-        );
-
-        engine.apply().unwrap();
-
-        assert!(calls.lock().unwrap().is_empty());
-        assert!(
-            persisted_resources(&project)[0]
-                .sensitive_attributes
-                .contains("value")
-        );
-    }
-
-    #[test]
-    fn apply_updates_existing_resource_state() {
-        let project = TestProject::new();
-        let (mut engine, calls) = apply_test_engine(
-            &project,
-            r#"resource("thing", "existing", {"value": "new"})"#,
-            vec![resource_state("thing.existing", "old")],
-            None,
-        );
-
-        let summary = engine.apply().unwrap();
-
-        assert_eq!(summary.updated, 1);
-        assert_eq!(
-            persisted_resources(&project),
-            vec![resource_state_with_result(
-                "thing.existing",
-                "new",
-                "updated"
-            )]
-        );
-        assert_eq!(
-            *calls.lock().unwrap(),
-            vec![(ResourceOperation::Update, "thing.existing".to_owned())]
-        );
-    }
-
-    #[test]
-    fn apply_deletes_resource_and_removes_it_from_state() {
-        let project = TestProject::new();
-        let (mut engine, calls) =
-            apply_test_engine(&project, "", vec![resource_state("thing.old", "old")], None);
-
-        let summary = engine.apply().unwrap();
-
-        assert_eq!(summary.deleted, 1);
-        assert!(persisted_resources(&project).is_empty());
-        assert_eq!(
-            *calls.lock().unwrap(),
-            vec![(ResourceOperation::Delete, "thing.old".to_owned())]
-        );
-    }
-
-    #[test]
-    fn destroy_deletes_tracked_resources_without_parsing_configuration() {
-        let project = TestProject::new();
-        let resources = vec![
-            resource_state("thing.first", "first"),
-            resource_state("thing.second", "second"),
-        ];
-        let (mut engine, calls) = apply_test_engine(&project, "resource(", resources, None);
-        let mut progress = Vec::new();
-
-        let destroyed = engine
-            .destroy_with_progress(|entry| progress.push(entry.clone()))
-            .unwrap();
-
-        assert_eq!(destroyed, 2);
-        assert!(persisted_resources(&project).is_empty());
-        assert_eq!(
-            *calls.lock().unwrap(),
-            vec![
-                (ResourceOperation::Delete, "thing.first".to_owned()),
-                (ResourceOperation::Delete, "thing.second".to_owned())
-            ]
-        );
-        assert_eq!(progress.len(), 2);
-        assert!(progress.iter().all(|entry| entry.action == "destroyed"));
-    }
-
-    #[test]
-    fn destroy_preserves_state_after_a_later_provider_failure() {
-        let project = TestProject::new();
-        let (mut engine, calls) = apply_test_engine(
-            &project,
-            "",
-            vec![
-                resource_state("thing.first", "first"),
-                resource_state("thing.second", "second"),
-            ],
-            Some("thing.second"),
-        );
-
-        let error = engine.destroy().unwrap_err();
-
-        assert!(format!("{error:#}").contains("failed to destroy resource `thing.second`"));
-        assert_eq!(
-            persisted_resources(&project),
-            vec![resource_state("thing.second", "second")]
-        );
-        assert_eq!(
-            *calls.lock().unwrap(),
-            vec![
-                (ResourceOperation::Delete, "thing.first".to_owned()),
-                (ResourceOperation::Delete, "thing.second".to_owned())
-            ]
-        );
-    }
-
-    #[test]
-    fn apply_does_not_invoke_provider_for_noop_resources() {
-        let project = TestProject::new();
-        let (mut engine, calls) = apply_test_engine(
-            &project,
-            r#"resource("thing", "same", {"value": "same"})"#,
-            vec![resource_state("thing.same", "same")],
-            None,
-        );
-        let state_path = project.0.join(".strata/state.json");
-        let original_state = fs::read(&state_path).unwrap();
-
-        let summary = engine.apply().unwrap();
-
-        assert_eq!(summary, ApplySummary::default());
-        assert!(calls.lock().unwrap().is_empty());
-        assert_eq!(fs::read(state_path).unwrap(), original_state);
-    }
-
-    #[test]
-    fn provider_failure_does_not_corrupt_persisted_state() {
-        let project = TestProject::new();
-        let (mut engine, _) = apply_test_engine(
-            &project,
-            r#"resource("thing", "existing", {"value": "new"})"#,
-            vec![resource_state("thing.existing", "old")],
-            Some("thing.existing"),
-        );
-        let state_path = project.0.join(".strata/state.json");
-        let original_state = fs::read(&state_path).unwrap();
-
-        let error = engine.apply().unwrap_err();
-
-        assert!(format!("{error:#}").contains("failed to execute Update"));
-        assert!(format!("{error:#}").contains("thing.existing"));
-        assert_eq!(fs::read(state_path).unwrap(), original_state);
-    }
-
-    #[test]
-    fn apply_preserves_successful_operations_when_a_later_operation_fails() {
-        let project = TestProject::new();
-        let (mut engine, _) = apply_test_engine(
-            &project,
-            r#"
-resource("thing", "first", {"value": "first"})
-resource("thing", "second", {"value": "second"})
-"#,
-            Vec::new(),
-            Some("thing.second"),
-        );
-
-        let error = engine.apply().unwrap_err();
-
-        assert!(format!("{error:#}").contains("thing.second"));
-        assert_eq!(
-            persisted_resources(&project),
-            vec![resource_state_with_result(
-                "thing.first",
-                "first",
-                "created"
-            )]
-        );
-    }
-}
+#[path = "engine_tests.rs"]
+mod tests;

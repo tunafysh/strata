@@ -53,7 +53,7 @@ impl bindings::strata::process::process::Host for ProviderState {
         let output = Output {
             stdout,
             stderr,
-            exit_code: result.status.code().unwrap_or_default().into(),
+            exit_code: result.status.code().unwrap_or_default(),
         };
 
         Ok(output)
@@ -117,6 +117,7 @@ impl ProviderInstance {
             address: ResourceId(state.address),
             resource_type,
             attributes,
+            depends_on: Vec::new(),
             sensitive_attributes: Default::default(),
             provider_metadata: Default::default(),
         }))
@@ -211,6 +212,7 @@ fn from_wit_state(
         address: ResourceId(state.address),
         resource_type,
         attributes,
+        depends_on: Vec::new(),
         sensitive_attributes: Default::default(),
         provider_metadata: Default::default(),
     })
