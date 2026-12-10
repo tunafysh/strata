@@ -67,7 +67,7 @@ impl TerraformAdapter {
             .iter()
             .filter(|installation| {
                 installation.address.name == provider
-                || installation.address.to_string() == provider
+                    || installation.address.to_string() == provider
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -90,7 +90,9 @@ impl TerraformAdapter {
         let installations = self.installations.clone();
         let mut sources = BTreeMap::<String, usize>::new();
         for installation in &installations {
-            *sources.entry(installation.address.to_string().clone()).or_default() += 1;
+            *sources
+                .entry(installation.address.to_string().clone())
+                .or_default() += 1;
         }
         for installation in installations {
             if sources[&installation.address.to_string()] > 1 {
@@ -99,7 +101,8 @@ impl TerraformAdapter {
                     installation.address
                 );
             }
-            self.launch_provider(&installation.address.to_string()).await?;
+            self.launch_provider(&installation.address.to_string())
+                .await?;
         }
         Ok(())
     }

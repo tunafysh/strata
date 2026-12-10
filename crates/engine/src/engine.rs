@@ -9,10 +9,14 @@ use std::{
 };
 use strata_config::{DiagnosticSeverity, SourceRange, StarlarkEngine, ValidationDiagnostic};
 use strata_core::{
-    manifest::{Manifest, ProviderAddress}, provider::Provider, resource::{
+    config::StrataConfiguration,
+    manifest::{Manifest, ProviderAddress},
+    provider::Provider,
+    resource::{
         OperationInput, OperationOutput, ResourceDefinition, ResourceOperation, ResourceState,
         ResourceType,
-    }, schema::ProviderSchema,
+    },
+    schema::ProviderSchema,
 };
 use strata_planner::{Plan, PlannedResourceChange, Planner, PlannerOperations};
 use strata_provider_runtime::{ProviderInstance, ProviderRuntime};
@@ -186,17 +190,27 @@ impl Engine {
 
         tracing::debug!("Creating project directories");
 
-        fs::create_dir_all(".strata/providers")?;
+        fs::create_dir_all(".strata")?;
+        fs::create_dir_all(&Path::new(".strata").join("providers"))?;
+        fs::create_dir_all(&Path::new(".strata").join("terraform-providers"))?;
 
         let state = Path::new(".strata").join("state.json");
-        let config = Path::new("main.strata");
+        let main = Path::new("main.strata");
+        let config = Path::new(".strata").join("config.toml");
 
         if !state.exists() {
             fs::write(state, "{\n\t\"version\": 1\n}")?;
         }
 
         if !config.exists() {
-            fs::write(config, "")?;
+            fs::write(
+                config,
+                toml::to_string_pretty(&StrataConfiguration::default())?,
+            )?;
+        }
+
+        if !main.exists() {
+            fs::write(main, "")?;
         }
 
         tracing::info!("Project initialized");
@@ -338,7 +352,10 @@ impl Engine {
                     .input
                     .ok_or_else(|| anyhow::anyhow!("planned replacement has no provider input"))?;
                 let OperationInput::Update { current, desired } = input else {
-                    bail!("planned replacement for `{}` is not an update", change.resource_id.0);
+                    bail!(
+                        "planned replacement for `{}` is not an update",
+                        change.resource_id.0
+                    );
                 };
                 let restore_definition = ResourceDefinition {
                     address: current.address.clone(),
@@ -435,8 +452,7 @@ impl Engine {
                                         change.resource_id.0
                                     );
                                 }
-                                restored_state.sensitive_attributes =
-                                    restore_sensitive_attributes;
+                                restored_state.sensitive_attributes = restore_sensitive_attributes;
                                 restored_state.depends_on = restore_dependencies;
                                 resources.push(restored_state);
                                 persist_state(&state_path, &resources).with_context(|| {
@@ -509,7 +525,9 @@ impl Engine {
                 .ok_or_else(|| anyhow::anyhow!("planned operation has no provider input"))?;
             let sensitive_values = sensitive_values_from_input(&input);
             let desired_sensitive_attributes = match &input {
-                OperationInput::Create { definition } => Some(definition.sensitive_attributes.clone()),
+                OperationInput::Create { definition } => {
+                    Some(definition.sensitive_attributes.clone())
+                }
                 OperationInput::Update { desired, .. } => {
                     Some(desired.sensitive_attributes.clone())
                 }
@@ -1227,7 +1245,10 @@ async fn detect_providers(
                     if !config.is_object() {
                         bail!(
                             "Terraform provider configuration for `{}` must be a JSON object",
-                            format!("{}/{}", installation.address.author, installation.address.name)
+                            format!(
+                                "{}/{}",
+                                installation.address.author, installation.address.name
+                            )
                         );
                     }
                     let key = if source_config.is_some() {
@@ -1458,7 +1479,10 @@ fn validate_state(resources: &[ResourceState], desired: &[ResourceDefinition]) -
         }
         for dependency in &definition.depends_on {
             if dependency == &definition.address {
-                bail!("resource `{}` cannot depend on itself", definition.address.0);
+                bail!(
+                    "resource `{}` cannot depend on itself",
+                    definition.address.0
+                );
             }
             if !desired
                 .iter()
@@ -1486,7 +1510,12 @@ fn validate_state(resources: &[ResourceState], desired: &[ResourceDefinition]) -
 }
 
 fn dependency_order<'a>(
-    resources: impl IntoIterator<Item = (&'a strata_core::resource::ResourceId, &'a [strata_core::resource::ResourceId])>,
+    resources: impl IntoIterator<
+        Item = (
+            &'a strata_core::resource::ResourceId,
+            &'a [strata_core::resource::ResourceId],
+        ),
+    >,
 ) -> Result<Vec<strata_core::resource::ResourceId>> {
     let entries = resources
         .into_iter()
@@ -1618,6 +1647,9 @@ pub enum EngineError {
 
     #[error("Failed to access project files: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("TOML serialization failed: {0}")]
+    Toml(#[from] toml::ser::Error),
 }
 
 #[cfg(test)]

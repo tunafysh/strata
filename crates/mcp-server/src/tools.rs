@@ -1,12 +1,20 @@
-use std::{fs, path::{Path, PathBuf}};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 use rmcp::{
-    ErrorData, RoleServer, ServerHandler, handler::server::{tool::ToolRouter, wrapper::Parameters}, model::{
+    ErrorData, RoleServer, ServerHandler,
+    handler::server::{tool::ToolRouter, wrapper::Parameters},
+    model::{
         ListResourcesResult, PaginatedRequestParams, ReadResourceRequestParams,
         ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
         ServerConfig,
-    }, schemars, service::RequestContext, tool, tool_handler, tool_router,
+    },
+    schemars,
+    service::RequestContext,
+    tool, tool_handler, tool_router,
 };
 use serde::Deserialize;
 use strata_engine::Engine;
@@ -48,7 +56,6 @@ fn redact_state(contents: &str) -> anyhow::Result<String> {
     Ok(serde_json::to_string_pretty(&state)?)
 }
 
-
 fn plan_attribute_line<T: std::fmt::Display>(
     name: &str,
     current: Option<&T>,
@@ -64,23 +71,16 @@ fn plan_attribute_line<T: std::fmt::Display>(
     };
 
     match (current, desired) {
-        (None, Some(desired)) => {
-            Some(format!("{name} = {}", display(desired)))
-        }
-        (Some(current), None) => {
-            Some(format!("{name} = {} -> (removed)", display(current)))
-        }
-        (Some(current), Some(desired)) => {
-            Some(format!(
-                "{name} = {} -> {}",
-                display(current),
-                display(desired)
-            ))
-        }
+        (None, Some(desired)) => Some(format!("{name} = {}", display(desired))),
+        (Some(current), None) => Some(format!("{name} = {} -> (removed)", display(current))),
+        (Some(current), Some(desired)) => Some(format!(
+            "{name} = {} -> {}",
+            display(current),
+            display(desired)
+        )),
         (None, None) => None,
     }
 }
-
 
 pub struct Strata {
     engine: Mutex<Engine>,
@@ -161,7 +161,7 @@ impl Strata {
     )]
     pub async fn apply(
         &self,
-        Parameters(params): Parameters<ApplyParams>
+        Parameters(params): Parameters<ApplyParams>,
     ) -> Result<String, ErrorData> {
         if !params.plan_reviewed || !params.confirm {
             return Ok(
@@ -188,7 +188,7 @@ impl Strata {
     )]
     pub async fn destroy(
         &self,
-        Parameters(params): Parameters<DestroyParams>
+        Parameters(params): Parameters<DestroyParams>,
     ) -> Result<String, ErrorData> {
         if !params.confirm {
             return Ok("Destroy cancelled. Explicit authorization is required.".to_owned());

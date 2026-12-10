@@ -1454,9 +1454,11 @@ mod tests {
             )]),
             ..definition.clone()
         };
-        assert!(provider
-            .requires_replacement(&created, &replacement)
-            .unwrap());
+        assert!(
+            provider
+                .requires_replacement(&created, &replacement)
+                .unwrap()
+        );
 
         let desired = ResourceDefinition {
             attributes: serde_json::Map::from_iter([(
@@ -1615,8 +1617,8 @@ mod tests {
                         .await)
                 }),
                 "/tfplugin6.Provider/PlanResourceChange" => Box::pin(async move {
-                    let service =
-                        service_fn(|request: Request<plan_resource_change::Request>| async {
+                    let service = service_fn(
+                        |request: Request<plan_resource_change::Request>| async {
                             let proposed =
                                 request.into_inner().proposed_new_state.ok_or_else(|| {
                                     Status::invalid_argument("missing proposed state")
@@ -1657,7 +1659,8 @@ mod tests {
                                 planned_private: vec![0x2a],
                                 ..Default::default()
                             }))
-                        });
+                        },
+                    );
                     Ok(Grpc::new(tonic_prost::ProstCodec::default())
                         .unary(service, request)
                         .await)

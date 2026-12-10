@@ -100,7 +100,7 @@ mod tests {
             address: ProviderAddress {
                 name: "test".to_owned(),
                 author: "example".to_owned(),
-                registry: "registry.example.com".to_owned()
+                registry: "registry.example.com".to_owned(),
             },
             version: "1.2.3".to_owned(),
             api_version: "0.1.0".to_owned(),

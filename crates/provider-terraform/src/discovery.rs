@@ -19,7 +19,7 @@ pub struct TerraformProviderInstallation {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ProviderManifest {
-    address: ProviderAddress, 
+    address: ProviderAddress,
     version: String,
     platform: String,
     executable: String,
@@ -130,8 +130,7 @@ fn identify_installation(
         let author = components[components.len() - 4];
         let name = components[components.len() - 3];
 
-        format!("{registry}/{author}/{name}")
-            .parse::<ProviderAddress>()?
+        format!("{registry}/{author}/{name}").parse::<ProviderAddress>()?
     } else {
         let Some(name) = infer_name(filename) else {
             return Ok(None);
@@ -243,7 +242,10 @@ mod tests {
         let providers = discover_providers(directory.path()).unwrap();
 
         assert_eq!(providers.len(), 1);
-        assert_eq!(providers[0].address, ProviderAddress::from_str("registry.terraform.io/hashicorp/local").unwrap());
+        assert_eq!(
+            providers[0].address,
+            ProviderAddress::from_str("registry.terraform.io/hashicorp/local").unwrap()
+        );
         assert_eq!(providers[0].version, "2.5.0");
     }
 

@@ -221,6 +221,7 @@ mod tests {
             attributes: serde_json::from_value(attributes).unwrap(),
             sensitive_attributes: BTreeSet::new(),
             provider_metadata: Default::default(),
+            depends_on: Vec::new(),
         }
     }
 

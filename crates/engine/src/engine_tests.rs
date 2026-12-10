@@ -885,12 +885,7 @@ fn destroy_orders_dependents_before_their_dependencies() {
     let dependency = resource_state("thing.dependency", "dependency");
     let mut dependent = resource_state("thing.dependent", "dependent");
     dependent.depends_on.push(dependency.address.clone());
-    let (mut engine, calls) = apply_test_engine(
-        &project,
-        "",
-        vec![dependency, dependent],
-        None,
-    );
+    let (mut engine, calls) = apply_test_engine(&project, "", vec![dependency, dependent], None);
 
     assert_eq!(block_on(engine.destroy()).unwrap(), 2);
 
@@ -921,10 +916,7 @@ fn destroy_failure_keeps_dependencies_of_failed_resources_tracked() {
     let message = format!("{error:#}");
     assert!(message.contains("thing.dependent"));
     assert!(message.contains("not destroyed because dependent resource"));
-    assert_eq!(
-        persisted_resources(&project),
-        vec![dependency, dependent]
-    );
+    assert_eq!(persisted_resources(&project), vec![dependency, dependent]);
     assert_eq!(
         *calls.lock().unwrap(),
         vec![(ResourceOperation::Delete, "thing.dependent".to_owned())]

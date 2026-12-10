@@ -1,17 +1,19 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_verbosity_flag::{Verbosity, WarnLevel};
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::{HumanBytes, ProgressBar, ProgressStyle};
 use owo_colors::OwoColorize;
 use std::{
     error::Error,
-    fmt,
+    fmt, fs,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
+use strata_core::{DownloadProgress, config::StrataConfiguration, manifest::ProviderAddress};
 use strata_engine::{ApplyProgress, Engine};
 use strata_mcp::server;
+use strata_registry::{strata::StrataRegistryClient, terraform::TerraformRegistryClient};
 
 use crate::util::install_completion;
 
@@ -23,10 +25,12 @@ enum ProviderCommands {
     Install {
         name: String,
         version: Option<String>,
+        #[arg(long)]
+        terraform: bool,
     },
-    Delete { 
-        name: String
-    }
+    Delete {
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -410,9 +414,9 @@ async fn run() -> Result<()> {
                 println!(
                     "\n{} Resources: {} created, {} updated, {} deleted.",
                     "Apply complete!".green(),
-                    summary.created,
-                    summary.updated,
-                    summary.deleted
+                    summary.created.green(),
+                    summary.updated.yellow(),
+                    summary.deleted.red()
                 );
             } else {
                 println!("Apply cancelled.");
@@ -517,8 +521,245 @@ async fn run() -> Result<()> {
             }
             println!("Validation succeeded: no errors found ({warnings} warnings).");
         }
-        Some(Commands::Provider { command: _ }) => todo!(),
-        Some(Commands::State { command: _ } ) => todo!(),
+        Some(Commands::Provider { command }) => match command {
+            ProviderCommands::Install {
+                name,
+                version,
+                terraform,
+            } => {
+                let config_path = args.project.join(".strata").join("config.toml");
+
+                let config: StrataConfiguration = toml::from_str(
+                    &fs::read_to_string(&config_path)
+                        .with_context(|| format!("failed to read {}", config_path.display()))?,
+                )?;
+
+                if terraform {
+                    let address: ProviderAddress = name
+                        .parse()
+                        .context("expected provider address: registry/namespace/name")?;
+
+                    let arch = match std::env::consts::ARCH {
+                        "x86_64" => "amd64",
+                        "aarch64" => "arm64",
+                        arch => arch,
+                    };
+
+                    let platform = format!("{}_{}", std::env::consts::OS, arch);
+
+                    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+
+                    let address_for_install = address.clone();
+                    let project_root = args.project.clone();
+                    let platform_for_install = platform.clone();
+
+                    let handle = tokio::spawn(async move {
+                        TerraformRegistryClient::new()
+                            .install(
+                                &address_for_install,
+                                version.as_deref(),
+                                &platform_for_install,
+                                &project_root,
+                                tx,
+                            )
+                            .await
+                    });
+
+                    let progress = ProgressBar::new_spinner();
+
+                    progress.set_style(ProgressStyle::with_template("{spinner:.cyan} {msg}")?);
+
+                    progress.enable_steady_tick(Duration::from_millis(100));
+                    progress.set_message(format!("Installing {address}..."));
+
+                    let mut has_content_length = false;
+
+                    while let Some(event) = rx.recv().await {
+                        match event {
+                            DownloadProgress::Started { total } => match total {
+                                Some(total) => {
+                                    has_content_length = true;
+
+                                    progress.set_style(
+                            ProgressStyle::with_template(
+                                "{msg} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta})"
+                            )?
+                            .progress_chars("━━╸─")
+                        );
+
+                                    progress.set_length(total);
+                                    progress.set_message(format!("Downloading {address}..."));
+                                }
+
+                                None => {
+                                    progress.set_style(ProgressStyle::with_template(
+                                        "{spinner:.cyan} {msg}",
+                                    )?);
+
+                                    progress.enable_steady_tick(Duration::from_millis(100));
+
+                                    progress.set_message(format!("Downloading {address}..."));
+                                }
+                            },
+
+                            DownloadProgress::Progress { downloaded } => {
+                                if has_content_length {
+                                    progress.set_position(downloaded);
+                                } else {
+                                    progress.set_message(format!(
+                                        "Downloading {address}... {}",
+                                        HumanBytes(downloaded)
+                                    ));
+                                }
+                            }
+
+                            DownloadProgress::Finished => {
+                                progress.set_style(ProgressStyle::with_template(
+                                    "{spinner:.cyan} {msg}",
+                                )?);
+
+                                progress.enable_steady_tick(Duration::from_millis(100));
+
+                                progress.set_message("Verifying and extracting provider...");
+                            }
+                        }
+                    }
+
+                    let result = handle.await;
+
+                    progress.finish_and_clear();
+
+                    let installation = result??;
+
+                    println!(
+                        "{}",
+                        format!(
+                            "Installed Terraform provider {} v{} ({})",
+                            installation.address, installation.version, installation.platform
+                        )
+                        .bold()
+                        .green()
+                    );
+                } else {
+                    let registry_url = config
+                        .strata_registries
+                        .get("strata")
+                        .context("Strata registry 'strata' is not configured")?;
+
+                    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+
+                    let client = StrataRegistryClient::new(registry_url)?;
+                    let registry = client.fetch_registry().await?;
+                    let metadata = client.fetch_provider(&registry, &name).await?;
+                    let entry = registry
+                        .providers
+                        .get(&name)
+                        .context("Provider entry disappeared from registry")?;
+
+                    let provider_path = entry.path.clone();
+
+                    let client_for_download = client;
+                    let version_for_download = version.clone();
+
+                    let handle = tokio::spawn(async move {
+                        client_for_download
+                            .download_provider(
+                                &metadata,
+                                &provider_path,
+                                version_for_download.as_deref(),
+                                tx,
+                            )
+                            .await
+                    });
+
+                    let progress = ProgressBar::new_spinner();
+                    progress.set_style(ProgressStyle::with_template("{spinner:.cyan} {msg}")?);
+                    progress.enable_steady_tick(Duration::from_millis(100));
+                    progress.set_message(format!("Downloading {name}..."));
+
+                    let mut has_content_length = false;
+
+                    while let Some(event) = rx.recv().await {
+                        match event {
+                            DownloadProgress::Started { total: Some(total) } => {
+                                has_content_length = true;
+
+                                progress.set_style(
+                                    ProgressStyle::with_template(
+                                        "{msg} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta})",
+                                    )?
+                                    .progress_chars("━━╸─"),
+                                );
+
+                                progress.set_length(total);
+                            }
+
+                            DownloadProgress::Started { total: None } => {
+                                progress.set_style(ProgressStyle::with_template(
+                                    "{spinner:.cyan} {msg}",
+                                )?);
+                            }
+
+                            DownloadProgress::Progress { downloaded } => {
+                                if has_content_length {
+                                    progress.set_position(downloaded);
+                                } else {
+                                    progress.set_message(format!(
+                                        "Downloading {name}... {}",
+                                        indicatif::HumanBytes(downloaded)
+                                    ));
+                                }
+                            }
+
+                            DownloadProgress::Finished => {
+                                progress.set_style(ProgressStyle::with_template(
+                                    "{spinner:.cyan} {msg}",
+                                )?);
+                                progress.set_message("Verifying and extracting provider...");
+                            }
+                        }
+                    }
+
+                    let result = handle.await;
+
+                    progress.finish_and_clear();
+
+                    let downloaded = result??;
+
+                    let installation_dir =
+                        args.project.join(".strata").join("providers").join(&name);
+
+                    tokio::fs::create_dir_all(&installation_dir).await?;
+
+                    tokio::fs::write(installation_dir.join("provider.wasm"), downloaded.binary)
+                        .await?;
+
+                    tokio::fs::write(installation_dir.join("manifest.toml"), downloaded.manifest)
+                        .await?;
+
+                    println!(
+                        "{}",
+                        format!("Installed Strata provider {} v{}", name, downloaded.version)
+                            .bold()
+                            .green()
+                    );
+                }
+            }
+            ProviderCommands::Delete { name } => {
+                let installation_dir = args.project.join(".strata").join("providers").join(&name);
+
+                if !installation_dir.exists() {
+                    bail!("Provider `{name}` is not installed");
+                }
+
+                tokio::fs::remove_dir_all(&installation_dir)
+                    .await
+                    .with_context(|| format!("failed to delete provider `{name}`"))?;
+
+                println!("{}", format!("Deleted provider {}", name).red());
+            }
+        },
+        Some(Commands::State { command: _ }) => todo!(),
         None => {
             use clap::CommandFactory;
 
