@@ -1265,12 +1265,12 @@ async fn detect_providers(
             }
             let version = installation.version.clone();
             terraform_launches.spawn(async move {
-                let mut instance = TerraformProviderInstance::launch_with_config_deferred(
-                    installation,
-                    provider_config,
-                )
-                .await
-                .with_context(|| format!("failed to launch Terraform provider `{source}`"))?;
+                let mut instance =
+                    TerraformProviderInstance::launch_with_config(installation, provider_config)
+                        .await
+                        .with_context(|| {
+                            format!("failed to launch Terraform provider `{source}`")
+                        })?;
                 let startup_diagnostics = instance.take_diagnostics();
                 Ok::<_, anyhow::Error>((source, version, instance, startup_diagnostics))
             });

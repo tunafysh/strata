@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use strata_core::manifest::ProviderAddress;
-use tracing::warn;
+use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerraformProviderInstallation {
@@ -19,6 +19,7 @@ pub struct TerraformProviderInstallation {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ProviderManifest {
+    #[serde(flatten)] // this caused me so much pain to fix...
     address: ProviderAddress,
     version: String,
     platform: String,
@@ -92,20 +93,39 @@ fn identify_installation(
     root: &Path,
     executable: &Path,
 ) -> Result<Option<TerraformProviderInstallation>> {
-    let manifest_path = executable
-        .parent()
-        .map(|directory| directory.join("manifest.toml"));
-    let manifest = match manifest_path.as_ref().filter(|path| path.is_file()) {
-        Some(path) => Some(
-            toml::from_str::<ProviderManifest>(&fs::read_to_string(path).with_context(|| {
+    let directory = executable.parent().unwrap_or_else(|| Path::new(""));
+    let manifest_path = directory.join("manifest.toml");
+
+    debug!(
+        executable = %executable.display(),
+        "Inspecting potential Terraform provider"
+    );
+
+    let manifest = if manifest_path.is_file() {
+        debug!(path = %manifest_path.display(), "Found provider manifest");
+
+        Some(
+            toml::from_str::<ProviderManifest>(&fs::read_to_string(&manifest_path).with_context(
+                || {
+                    format!(
+                        "failed to read Terraform provider manifest `{}`",
+                        manifest_path.display()
+                    )
+                },
+            )?)
+            .with_context(|| {
                 format!(
-                    "failed to read Terraform provider manifest `{}`",
-                    path.display()
+                    "invalid Terraform provider manifest `{}`",
+                    manifest_path.display()
                 )
-            })?)
-            .with_context(|| format!("invalid Terraform provider manifest `{}`", path.display()))?,
-        ),
-        None => None,
+            })?,
+        )
+    } else {
+        debug!(
+            path = %manifest_path.display(),
+            "No provider manifest found"
+        );
+        None
     };
 
     let relative = executable.strip_prefix(root).unwrap_or(executable);
@@ -115,68 +135,118 @@ fn identify_installation(
         .components()
         .filter_map(|component| component.as_os_str().to_str())
         .collect::<Vec<_>>();
+
     let filename = executable
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
+
     let standard_layout = components.len() >= 5;
-    let recognized_name = filename.starts_with("terraform-provider-");
-    if manifest.is_none() && !standard_layout && !recognized_name {
-        return Ok(None);
-    }
+
+    debug!(
+        filename,
+        standard_layout,
+        component_count = components.len(),
+        "Analyzing provider installation layout"
+    );
 
     let inferred_address = if standard_layout {
         let registry = components[components.len() - 5];
         let author = components[components.len() - 4];
         let name = components[components.len() - 3];
 
-        format!("{registry}/{author}/{name}").parse::<ProviderAddress>()?
-    } else {
-        let Some(name) = infer_name(filename) else {
-            return Ok(None);
-        };
+        let address = format!("{registry}/{author}/{name}").parse::<ProviderAddress>()?;
 
-        ProviderAddress {
-            registry: "unknown".to_owned(),
-            author: "unknown".to_owned(),
-            name,
-        }
+        debug!(%address, "Identified Terraform provider from directory layout");
+
+        Some(address)
+    } else {
+        infer_name(filename).map(|name| {
+            debug!(%name, "Inferred provider name from executable filename");
+
+            ProviderAddress {
+                registry: "unknown".to_owned(),
+                author: "unknown".to_owned(),
+                name,
+            }
+        })
     };
+
     let inferred_version = if standard_layout {
-        components[components.len() - 2].to_owned()
+        Some(components[components.len() - 2].to_owned())
     } else {
-        infer_version(filename).unwrap_or_default()
+        infer_version(filename)
     };
-    let inferred_platform = components.last().copied().unwrap_or_default().to_owned();
-    let manifest = manifest.unwrap_or_default();
-    let address = if manifest.address.name.is_empty() {
-        inferred_address
-    } else {
-        manifest.address
-    };
-    let version = nonempty(&manifest.version).unwrap_or(inferred_version);
-    let platform = nonempty(&manifest.platform).unwrap_or(inferred_platform);
-    if !manifest.executable.is_empty() {
-        let declared = executable
-            .parent()
-            .unwrap_or_else(|| Path::new(""))
-            .join(&manifest.executable);
-        if declared != executable {
-            warn!(
-                "Ignoring executable `{}` because manifest declares `{}`",
-                executable.display(),
-                declared.display()
-            );
-            return Ok(None);
-        }
-    }
 
-    Ok(Some(TerraformProviderInstallation {
+    let inferred_platform = if standard_layout {
+        components.last().map(|value| (*value).to_owned())
+    } else {
+        None
+    };
+
+    let (address, version, platform) = match manifest {
+        Some(manifest) => {
+            let address = if manifest.address.name.is_empty() {
+                inferred_address
+            } else {
+                debug!(
+                    %manifest.address,
+                    "Using provider address from manifest"
+                );
+                Some(manifest.address)
+            };
+
+            let version = nonempty(&manifest.version).or(inferred_version);
+            let platform = nonempty(&manifest.platform).or(inferred_platform);
+
+            if !manifest.executable.is_empty() {
+                let declared = directory.join(&manifest.executable);
+
+                if declared != executable {
+                    warn!(
+                        discovered = %executable.display(),
+                        declared = %declared.display(),
+                        "Provider executable does not match manifest declaration"
+                    );
+
+                    bail!(
+                        "provider manifest `{}` declares executable `{}`, but discovered `{}`",
+                        manifest_path.display(),
+                        declared.display(),
+                        executable.display()
+                    );
+                }
+            }
+
+            (address, version, platform)
+        }
+        None => (inferred_address, inferred_version, inferred_platform),
+    };
+
+    let (Some(address), Some(version), Some(platform)) = (address, version, platform) else {
+        debug!(
+            executable = %executable.display(),
+            "Skipping executable: insufficient provider metadata"
+        );
+        return Ok(None);
+    };
+
+    let installation = TerraformProviderInstallation {
         address,
         version,
         platform,
         executable: executable.to_path_buf(),
-    }))
+    };
+
+    info!(
+        address = %installation.address,
+        version = %installation.version,
+        platform = %installation.platform,
+        executable = %installation.executable.display(),
+        "Discovered Terraform provider"
+    );
+
+    Ok(Some(installation))
 }
 
 fn infer_name(filename: &str) -> Option<String> {

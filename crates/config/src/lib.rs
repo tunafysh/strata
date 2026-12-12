@@ -52,8 +52,11 @@ pub struct ValidationDiagnostic {
 
 #[derive(ProvidesStaticType)]
 struct ProviderContext<'a> {
+    root: &'a Path,
     providers: &'a BTreeMap<String, ProviderSchema>,
     resources: &'a RefCell<BTreeMap<String, ResourceDefinition>>,
+    provider_configs: &'a RefCell<BTreeMap<String, serde_json::Value>>,
+    generated_files: &'a RefCell<BTreeMap<PathBuf, String>>,
     diagnostics: Option<&'a RefCell<Vec<ValidationDiagnostic>>>,
 }
 
@@ -94,6 +97,102 @@ impl<'v> StarlarkValue<'v> for SensitiveString {
 
 #[starlark_module]
 fn strata_globals(builder: &mut GlobalsBuilder) {
+    fn provider<'v>(
+        #[starlark(require = pos)] name: String,
+        #[starlark(require = pos)] config: DictRef<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        let context = eval
+            .extra
+            .ok_or_else(|| anyhow!("Evaluator context was not supplied."))?
+            .downcast_ref::<ProviderContext>()
+            .ok_or_else(|| anyhow!("Invalid evaluator context."))?;
+        let result = (|| -> anyhow::Result<()> {
+            // Resolve the provider by exact key or short name.
+            let matches: Vec<_> = context
+                .providers
+                .iter()
+                .filter(|(key, _)| {
+                    key.as_str() == name
+                        || key
+                            .split('@')
+                            .next()
+                            .unwrap_or(key)
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(key)
+                            == name
+                })
+                .collect();
+
+            let provider_name = match matches.as_slice() {
+                [] => bail!("No installed provider named `{name}`."),
+                [(provider_name, _)] => (*provider_name).clone(),
+                _ => {
+                    let names = matches
+                        .iter()
+                        .map(|(key, _)| key.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+
+                    bail!("Provider name `{name}` is ambiguous: {names}.");
+                }
+            };
+
+            // Convert the Starlark dictionary into a JSON object.
+            let mut values = serde_json::Map::new();
+
+            for (key, value) in config.iter() {
+                let key = key
+                    .unpack_str()
+                    .ok_or_else(|| anyhow!("Provider configuration keys must be strings."))?;
+
+                if values.contains_key(key) {
+                    bail!("Duplicate provider configuration key `{key}`.");
+                }
+
+                let value = value.to_json_value().map_err(|_| {
+                    anyhow!("Provider configuration attribute `{key}` is not JSON-compatible.")
+                })?;
+
+                values.insert(key.to_owned(), value);
+            }
+
+            let config = serde_json::Value::Object(values);
+
+            // Register the configuration.
+            let mut configs = context
+                .provider_configs
+                .try_borrow_mut()
+                .map_err(|_| anyhow!("Provider configuration registry is already borrowed."))?;
+
+            if configs.contains_key(&provider_name) {
+                bail!("Provider `{provider_name}` is already configured.");
+            }
+
+            configs.insert(provider_name, config);
+
+            Ok(())
+        })();
+
+        match result {
+            Ok(()) => Ok(NoneType),
+            Err(error) => {
+                let Some(diagnostics) = context.diagnostics else {
+                    return Err(error);
+                };
+
+                diagnostics.borrow_mut().push(diagnostic_from_eval(
+                    eval,
+                    DiagnosticSeverity::Error,
+                    error.to_string(),
+                ));
+
+                Ok(NoneType)
+            }
+        }
+    }
+
     fn resource<'v>(
         #[starlark(require = pos)] ty: String,
         #[starlark(require = pos)] name: String,
@@ -195,6 +294,106 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
                 Ok(NoneType)
             }
         }
+    }
+
+    fn file<'v>(
+        #[starlark(require = pos)] path: String,
+        #[starlark(require = pos)] content: String,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        let context = eval
+            .extra
+            .ok_or_else(|| anyhow!("Evaluator context was not supplied."))?
+            .downcast_ref::<ProviderContext>()
+            .ok_or_else(|| anyhow!("Invalid evaluator context."))?;
+
+        let result = (|| -> anyhow::Result<()> {
+            let relative = Path::new(&path);
+
+            if path.is_empty()
+                || relative.is_absolute()
+                || relative.components().any(|component| {
+                    matches!(
+                        component,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                })
+            {
+                bail!("Generated file path `{path}` must stay within the project root.");
+            }
+
+            let destination = context.root.join(relative);
+
+            // Check the nearest existing ancestor to prevent symlink escapes.
+            let mut ancestor = destination.as_path();
+
+            while !ancestor.exists() {
+                ancestor = ancestor
+                    .parent()
+                    .ok_or_else(|| anyhow!("Invalid generated file path `{path}`."))?;
+            }
+
+            let resolved = fs::canonicalize(ancestor)
+                .with_context(|| format!("Failed to resolve generated file path `{path}`."))?;
+
+            if !resolved.starts_with(context.root) {
+                bail!("Generated file path `{path}` must stay within the project root.");
+            }
+
+            let mut files = context
+                .generated_files
+                .try_borrow_mut()
+                .map_err(|_| anyhow!("Generated file registry is already borrowed."))?;
+
+            if files.contains_key(relative) {
+                bail!("Generated file `{path}` is already declared.");
+            }
+
+            files.insert(relative.to_path_buf(), content);
+
+            Ok(())
+        })();
+
+        match result {
+            Ok(()) => Ok(NoneType),
+            Err(error) => {
+                let Some(diagnostics) = context.diagnostics else {
+                    return Err(error);
+                };
+
+                diagnostics.borrow_mut().push(diagnostic_from_eval(
+                    eval,
+                    DiagnosticSeverity::Error,
+                    error.to_string(),
+                ));
+
+                Ok(NoneType)
+            }
+        }
+    }
+
+    fn template<'v>(
+        #[starlark(require = pos)] source: String,
+        #[starlark(require = pos)] variables: DictRef<'v>,
+    ) -> anyhow::Result<String> {
+        let mut values = serde_json::Map::new();
+
+        for (key, value) in variables.iter() {
+            let key = key
+                .unpack_str()
+                .ok_or_else(|| anyhow!("Template variable names must be strings."))?;
+
+            let value = value.to_json_value().map_err(|error| {
+                anyhow!("Template variable `{key}` is not JSON-compatible: {error}")
+            })?;
+
+            values.insert(key.to_owned(), value);
+        }
+
+        let context = tera::Context::from_serialize(&values)
+            .context("Failed to construct template context.")?;
+
+        tera::Tera::one_off(&source, &context, false).context("Failed to render template.")
     }
 
     fn env(#[starlark(require = pos)] name: String) -> anyhow::Result<String> {
@@ -490,6 +689,8 @@ pub struct StarlarkEngine {
     root: PathBuf,
     providers: BTreeMap<String, ProviderSchema>,
     resources: RefCell<BTreeMap<String, ResourceDefinition>>,
+    provider_configs: RefCell<BTreeMap<String, serde_json::Value>>,
+    generated_files: RefCell<BTreeMap<PathBuf, String>>,
 }
 
 impl StarlarkEngine {
@@ -514,6 +715,8 @@ impl StarlarkEngine {
             root: root.into(),
             globals,
             providers,
+            generated_files: RefCell::new(BTreeMap::new()),
+            provider_configs: RefCell::new(BTreeMap::new()),
             resources: RefCell::new(BTreeMap::new()),
         }
     }
@@ -531,9 +734,14 @@ impl StarlarkEngine {
             .with_context(|| format!("failed to resolve project root `{}`", self.root.display()))?;
         let entry = resolve_path(&root, path.as_ref())?;
         self.resources.borrow_mut().clear();
+        self.provider_configs.borrow_mut().clear();
+        self.generated_files.borrow_mut().clear();
         let context = ProviderContext {
+            root: &root,
             providers: &self.providers,
             resources: &self.resources,
+            provider_configs: &self.provider_configs,
+            generated_files: &self.generated_files,
             diagnostics: None,
         };
 
@@ -596,10 +804,15 @@ impl StarlarkEngine {
             }
         };
         self.resources.borrow_mut().clear();
+        self.provider_configs.borrow_mut().clear();
+        self.generated_files.borrow_mut().clear();
         let collector = RefCell::new(Vec::new());
         let context = ProviderContext {
+            root: &root,
             providers: &self.providers,
             resources: &self.resources,
+            provider_configs: &self.provider_configs,
+            generated_files: &self.generated_files,
             diagnostics: Some(&collector),
         };
         let mut overrides = BTreeMap::new();

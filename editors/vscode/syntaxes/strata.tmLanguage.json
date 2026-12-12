@@ -1,0 +1,205 @@
+
+{
+    "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+    "scopeName": "source.strata",
+    "patterns": [
+        { "include": "#comments" },
+        { "include": "#strings" },
+        { "include": "#function_definitions" },
+        { "include": "#support_functions" },
+        { "include": "#builtin_functions" },
+        { "include": "#keywords" },
+        { "include": "#constants" },
+        { "include": "#numbers" },
+        { "include": "#operators" },
+        { "include": "#function_calls" }
+    ],
+    "repository": {
+        "comments": {
+            "patterns": [
+                {
+                    "name": "comment.line.number-sign.strata",
+                    "match": "#.*$"
+                }
+            ]
+        },
+
+        "strings": {
+            "patterns": [
+                {
+                    "name": "string.quoted.triple.double.starlark",
+                    "begin": "\"\"\"",
+                    "end": "\"\"\"",
+                    "patterns": [
+                        { "include": "#string_escapes" }
+                    ]
+                },
+                {
+                    "name": "string.quoted.triple.single.starlark",
+                    "begin": "'''",
+                    "end": "'''",
+                    "patterns": [
+                        { "include": "#string_escapes" }
+                    ]
+                },
+                {
+                    "name": "string.quoted.double.starlark",
+                    "begin": "\"",
+                    "end": "\"",
+                    "patterns": [
+                        { "include": "#string_escapes" }
+                    ]
+                },
+                {
+                    "name": "string.quoted.single.starlark",
+                    "begin": "'",
+                    "end": "'",
+                    "patterns": [
+                        { "include": "#string_escapes" }
+                    ]
+                }
+            ]
+        },
+
+        "string_escapes": {
+            "patterns": [
+                {
+                    "name": "constant.character.escape.starlark",
+                    "match": "\\\\(\\\\|[\"'abfnrtv]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{1,3})"
+                }
+            ]
+        },
+
+        "function_definitions": {
+            "patterns": [
+                {
+                    "name": "meta.function.definition.starlark",
+                    "match": "\\b(def)(\\s+)([a-zA-Z_][a-zA-Z0-9_]*)",
+                    "captures": {
+                        "1": {
+                            "name": "keyword.declaration.function.starlark"
+                        },
+                        "3": {
+                            "name": "entity.name.function.starlark"
+                        }
+                    }
+                }
+            ]
+        },
+
+        "support_functions": {
+            "patterns": [
+                {
+                    "name": "support.function.strata",
+                    "match": "\\b(resource|provider|file|template|env|secret)(?=\\s*\\()"
+                }
+            ]
+        },
+
+        "builtin_functions": {
+            "patterns": [
+                {
+                    "name": "support.function.builtin.starlark",
+                    "match": "\\b(all|any|bool|dict|dir|enumerate|fail|float|getattr|hasattr|hash|int|len|list|max|min|print|range|repr|reversed|set|sorted|str|tuple|type|zip)(?=\\s*\\()"
+                }
+            ]
+        },
+
+        "keywords": {
+            "patterns": [
+                {
+                    "name": "keyword.control.branch.starlark",
+                    "match": "\\b(if|elif|else)\\b"
+                },
+                {
+                    "name": "keyword.control.loop.starlark",
+                    "match": "\\b(for|in|break|continue)\\b"
+                },
+                {
+                    "name": "keyword.control.flow.starlark",
+                    "match": "\\b(return|pass)\\b"
+                },
+                {
+                    "name": "keyword.control.import.starlark",
+                    "match": "\\bload\\b"
+                },
+                {
+                    "name": "keyword.declaration.function.starlark",
+                    "match": "\\bdef\\b"
+                },
+                {
+                    "name": "keyword.operator.logical.starlark",
+                    "match": "\\b(and|or|not|is)\\b"
+                }
+            ]
+        },
+
+        "constants": {
+            "patterns": [
+                {
+                    "name": "constant.language.boolean.starlark",
+                    "match": "\\b(True|False)\\b"
+                },
+                {
+                    "name": "constant.language.none.starlark",
+                    "match": "\\bNone\\b"
+                }
+            ]
+        },
+
+        "numbers": {
+            "patterns": [
+                {
+                    "name": "constant.numeric.integer.hexadecimal.starlark",
+                    "match": "\\b0[xX][0-9a-fA-F]+\\b"
+                },
+                {
+                    "name": "constant.numeric.integer.binary.starlark",
+                    "match": "\\b0[bB][01]+\\b"
+                },
+                {
+                    "name": "constant.numeric.integer.octal.starlark",
+                    "match": "\\b0[oO][0-7]+\\b"
+                },
+                {
+                    "name": "constant.numeric.float.starlark",
+                    "match": "\\b[0-9]+\\.[0-9]*([eE][+-]?[0-9]+)?\\b|\\b[0-9]+[eE][+-]?[0-9]+\\b"
+                },
+                {
+                    "name": "constant.numeric.integer.starlark",
+                    "match": "\\b[0-9]+\\b"
+                }
+            ]
+        },
+
+        "operators": {
+            "patterns": [
+                {
+                    "name": "keyword.operator.assignment.starlark",
+                    "match": "\\+=|-=|\\*=|/=|//=|%=|&=|\\|=|\\^=|<<=|>>=|="
+                },
+                {
+                    "name": "keyword.operator.comparison.starlark",
+                    "match": "==|!=|<=|>=|<|>"
+                },
+                {
+                    "name": "keyword.operator.arithmetic.starlark",
+                    "match": "\\*\\*|//|\\+|-|\\*|/|%"
+                },
+                {
+                    "name": "keyword.operator.bitwise.starlark",
+                    "match": "<<|>>|&|\\||\\^|~"
+                }
+            ]
+        },
+
+        "function_calls": {
+            "patterns": [
+                {
+                    "name": "entity.name.function.call.starlark",
+                    "match": "\\b[a-zA-Z_][a-zA-Z0-9_]*(?=\\s*\\()"
+                }
+            ]
+        }
+    }
+}

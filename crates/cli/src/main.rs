@@ -87,6 +87,10 @@ struct StrataCli {
 
     #[arg(long, conflicts_with = "mcp")]
     lsp: bool,
+
+    #[arg(long, requires = "lsp")]
+    stdio: bool,
+
     #[command(flatten)]
     verbosity: Verbosity<WarnLevel>,
 }
