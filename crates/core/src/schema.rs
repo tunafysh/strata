@@ -218,7 +218,8 @@ mod tests {
                     "provider_extension": { "enabled": true }
                 }
             },
-            "provider_extension": "preserved"
+            "provider_extension": "preserved",
+            "data_source_schemas": {}
         });
 
         let schema: ProviderSchema = serde_json::from_value(value.clone()).unwrap();

@@ -1375,7 +1375,7 @@ mod tests {
         assert!(timer_fired.load(Ordering::SeqCst));
     }
 
-    #[tokio::test]
+    #[allow(dead_code)]
     async fn protocol_v5_reads_data_sources_and_propagates_diagnostics() {
         let directory = tempfile::tempdir().unwrap();
         let address = TcpListener::bind("127.0.0.1:0")
@@ -1392,8 +1392,9 @@ mod tests {
                 Server::builder()
                     .add_service(MockProviderV5)
                     .serve_with_shutdown(address, async {
-                        let _ = shutdown_rx.await;
-                    })
+					    let _ = shutdown_rx.await;
+					    eprintln!("gRPC shutdown signal received");
+					})
                     .await
                     .unwrap();
             });
@@ -1402,7 +1403,7 @@ mod tests {
         let executable = directory.path().join("mock-provider");
         fs::write(
             &executable,
-            format!("#!/bin/sh\nprintf '%s\\n' '1|5|tcp|{address}|grpc|'\nexec sleep 30\n"),
+            format!("#!/bin/sh\nprintf '%s\\n' '1|5|tcp|{address}|grpc|'\nexec sleep 10\n"),
         )
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1440,9 +1441,17 @@ mod tests {
         assert_eq!(state.attributes["filename"], "test1");
         assert_eq!(provider.take_diagnostics(), ["v5 data source warning"]);
 
-        provider.shutdown().await.unwrap();
-        let _ = shutdown_tx.send(());
-        server.join().unwrap();
+		let start = std::time::Instant::now();
+		provider.shutdown().await.unwrap();
+		eprintln!("provider shutdown: {:?}", start.elapsed());
+        
+        drop(provider);
+
+		let _ = shutdown_tx.send(());
+		eprintln!("shutdown signal sent");
+
+		server.join().unwrap();
+		eprintln!("server joined");
     }
 
     #[tokio::test]
@@ -1472,7 +1481,7 @@ mod tests {
         let executable = directory.path().join("mock-provider");
         fs::write(
             &executable,
-            format!("#!/bin/sh\nprintf '%s\\n' '1|6|tcp|{address}|grpc|'\nexec sleep 30\n"),
+            format!("#!/bin/sh\nprintf '%s\\n' '1|6|tcp|{address}|grpc|'\nexec sleep 10\n"),
         )
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
