@@ -35,28 +35,62 @@ jobs:
       - name: Setup Rust cache
         uses: swatinem/rust-cache@v2
 
+      - name: Install Protocol Buffers compiler
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Build CLI
         run: cargo build --release --locked
 
       - name: Package binary
         shell: bash
         run: |
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            binary="strata.exe"
-          else
-            binary="strata"
-          fi
+          case "$RUNNER_OS:$RUNNER_ARCH" in
+            Linux:X64)
+              target="linux-x86_64"
+              binary="strata"
+              ;;
+            Linux:ARM64)
+              target="linux-aarch64"
+              binary="strata"
+              ;;
+            macOS:X64)
+              target="macos-x86_64"
+              binary="strata"
+              ;;
+            macOS:ARM64)
+              target="macos-arm64"
+              binary="strata"
+              ;;
+            Windows:X64)
+              target="windows-x86_64"
+              binary="strata.exe"
+              ;;
+            Windows:ARM64)
+              target="windows-arm64"
+              binary="strata.exe"
+              ;;
+            *)
+              echo "Unsupported runner: $RUNNER_OS:$RUNNER_ARCH"
+              exit 1
+              ;;
+          esac
 
           test -f "target/release/$binary"
 
-          tar -czf "strata-${{ matrix.platform }}.tar.gz" \
+          archive="strata-${target}.tar.gz"
+
+          tar -czf "$archive" \
             -C target/release "$binary"
+
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
 
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: strata-${{ matrix.platform }}
-          path: strata-${{ matrix.platform }}.tar.gz
+          name: ${{ env.ARCHIVE }}
+          path: ${{ env.ARCHIVE }}
           if-no-files-found: error
 
   release:
