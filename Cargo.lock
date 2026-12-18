@@ -3862,7 +3862,7 @@ dependencies = [
 
 [[package]]
 name = "strata-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3889,7 +3889,7 @@ dependencies = [
 
 [[package]]
 name = "strata-config"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "allocative",
  "anyhow",
@@ -3903,7 +3903,7 @@ dependencies = [
 
 [[package]]
 name = "strata-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -3914,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "strata-engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -3932,7 +3932,7 @@ dependencies = [
 
 [[package]]
 name = "strata-lsp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -3947,7 +3947,7 @@ dependencies = [
 
 [[package]]
 name = "strata-mcp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "rmcp",
@@ -3960,7 +3960,7 @@ dependencies = [
 
 [[package]]
 name = "strata-planner"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde_json",
  "strata-core",
@@ -3970,7 +3970,7 @@ dependencies = [
 
 [[package]]
 name = "strata-provider-runtime"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -3994,7 +3994,7 @@ dependencies = [
 
 [[package]]
 name = "strata-provider-terraform"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "hyper-util",
@@ -4016,7 +4016,7 @@ dependencies = [
 
 [[package]]
 name = "strata-registry"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "futures-util",
