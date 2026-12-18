@@ -3,6 +3,9 @@ resolver = "3"
 members = ["crates/cli","crates/engine", "crates/provider-sdk", "crates/config", "crates/provider-runtime", "crates/core", "crates/planner", "crates/lsp-server", "crates/mcp-server", "crates/provider-terraform", "crates/registry"]
 exclude = ["examples/file-provider"]
 
+[workspace.package]
+version = "1.0.0"
+
 [workspace.dependencies]
 anyhow = "1.0.105"
 thiserror = "2.0.21"
