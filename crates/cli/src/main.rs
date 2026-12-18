@@ -12,10 +12,14 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use strata_core::{DownloadProgress, config::StrataConfiguration, manifest::ProviderAddress};
+use strata_core::{
+    DownloadProgress,
+    config::StrataConfiguration,
+    manifest::ProviderAddress,
+};
 use strata_engine::{ApplyProgress, Engine};
 use strata_mcp::server;
-use strata_registry::{strata::StrataRegistryClient, terraform::TerraformRegistryClient};
+use strata_registry::{RemoteProviderAddress, strata::StrataRegistryClient, terraform::TerraformRegistryClient};
 
 use crate::util::install_completion;
 
@@ -541,9 +545,11 @@ async fn run() -> Result<()> {
                 )?;
 
                 if terraform {
-                    let address: ProviderAddress = name
+                    let address: RemoteProviderAddress = name
                         .parse()
-                        .context("expected provider address: registry/namespace/name")?;
+                        .context("expected provider address: [registry/]namespace/name")?;
+
+                    let address: ProviderAddress = address.resolve(&config).await?;
 
                     let arch = match std::env::consts::ARCH {
                         "x86_64" => "amd64",

@@ -37,6 +37,7 @@ pub struct RegistryProvider {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StrataRegistry {
     pub api_version: u16,
+    pub base_url: Url,
     pub providers: BTreeMap<String, RegistryProvider>,
 }
 
@@ -63,6 +64,14 @@ impl StrataRegistryClient {
             client: Client::new(),
             base_url: ensure_trailing_slash(base_url),
         })
+    }
+
+    pub fn base_url(&self) -> Url {
+        self.base_url.clone()
+    }
+
+    pub fn base_url_to_string(&self) -> String {
+        self.base_url.to_string()
     }
 
     async fn get_text(&self, url: Url) -> Result<String> {
@@ -230,6 +239,19 @@ impl StrataRegistry {
     /// Convenience helper that constructs a [`StrataRegistryClient`] and fetches `registry.json`.
     pub async fn new(url: &str) -> Result<Self> {
         let client = StrataRegistryClient::new(url)?;
-        client.fetch_registry().await
+        let registry = client.fetch_registry().await?;
+
+        Ok(Self {
+            base_url: client.base_url(),
+            ..registry
+        })
+    }
+
+    pub fn base_url(&self) -> Url {
+        self.base_url.clone()
+    }
+
+    pub fn base_url_to_string(&self) -> String {
+        self.base_url.to_string()
     }
 }
