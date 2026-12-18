@@ -119,7 +119,7 @@ else
 fi
 
 SHELL_NAME="$(basename "$SHELL")"
-"$TARGET_PATH/strata" completion "$SHELL_NAME"
+"$TARGET_PATH/strata" completions "$SHELL_NAME"
 
 # PATH check
 case ":${PATH}:" in
