@@ -2,10 +2,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// Project-level registry configuration stored in `.strata/config.toml`.
 #[derive(Serialize, Deserialize)]
 pub struct StrataConfiguration {
+    /// Named Strata WASM provider registries mapped to their base URLs.
     #[serde(rename = "strata-registries")]
     pub strata_registries: BTreeMap<String, String>,
+    /// Named Terraform-compatible registries mapped to their base URLs.
     #[serde(rename = "terraform-registries")]
     pub terraform_registries: BTreeMap<String, String>,
 }

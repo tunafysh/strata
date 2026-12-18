@@ -23,6 +23,7 @@ use strata_core::{
     schema::{AttributeType, ProviderSchema, ResourceSchema},
 };
 
+/// Severity level attached to a [`ValidationDiagnostic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticSeverity {
     Error,
@@ -30,18 +31,21 @@ pub enum DiagnosticSeverity {
     Information,
 }
 
+/// Zero-based line and column offset within a Starlark source file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SourcePosition {
     pub line: usize,
     pub column: usize,
 }
 
+/// Half-open source span bounded by start and end [`SourcePosition`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SourceRange {
     pub start: SourcePosition,
     pub end: SourcePosition,
 }
 
+/// Diagnostic produced while parsing, loading, or validating Starlark configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationDiagnostic {
     pub file: PathBuf,
@@ -95,6 +99,36 @@ impl<'v> StarlarkValue<'v> for SensitiveString {
     }
 }
 
+fn provider_context<'a, 'v>(
+    eval: &Evaluator<'v, 'a, '_>,
+) -> anyhow::Result<&'a ProviderContext<'a>> {
+    eval.extra
+        .ok_or_else(|| anyhow!("Evaluator context was not supplied."))?
+        .downcast_ref::<ProviderContext>()
+        .ok_or_else(|| anyhow!("Invalid evaluator context."))
+}
+
+fn record_or_return_error(
+    eval: &Evaluator<'_, '_, '_>,
+    diagnostics: Option<&RefCell<Vec<ValidationDiagnostic>>>,
+    result: anyhow::Result<()>,
+) -> anyhow::Result<NoneType> {
+    match result {
+        Ok(()) => Ok(NoneType),
+        Err(error) => {
+            let Some(diagnostics) = diagnostics else {
+                return Err(error);
+            };
+            diagnostics.borrow_mut().push(diagnostic_from_eval(
+                eval,
+                DiagnosticSeverity::Error,
+                error.to_string(),
+            ));
+            Ok(NoneType)
+        }
+    }
+}
+
 #[starlark_module]
 fn strata_globals(builder: &mut GlobalsBuilder) {
     fn provider<'v>(
@@ -102,11 +136,7 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] config: DictRef<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<NoneType> {
-        let context = eval
-            .extra
-            .ok_or_else(|| anyhow!("Evaluator context was not supplied."))?
-            .downcast_ref::<ProviderContext>()
-            .ok_or_else(|| anyhow!("Invalid evaluator context."))?;
+        let context = provider_context(eval)?;
         let result = (|| -> anyhow::Result<()> {
             // Resolve the provider by exact key or short name.
             let matches: Vec<_> = context
@@ -175,22 +205,7 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
             Ok(())
         })();
 
-        match result {
-            Ok(()) => Ok(NoneType),
-            Err(error) => {
-                let Some(diagnostics) = context.diagnostics else {
-                    return Err(error);
-                };
-
-                diagnostics.borrow_mut().push(diagnostic_from_eval(
-                    eval,
-                    DiagnosticSeverity::Error,
-                    error.to_string(),
-                ));
-
-                Ok(NoneType)
-            }
-        }
+        record_or_return_error(eval, context.diagnostics, result)
     }
 
     fn resource<'v>(
@@ -200,11 +215,7 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
         #[starlark(default = NoneType)] depends_on: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<NoneType> {
-        let context = eval
-            .extra
-            .ok_or_else(|| anyhow!("Evaluator context was not supplied."))?
-            .downcast_ref::<ProviderContext>()
-            .ok_or_else(|| anyhow!("Invalid evaluator context."))?;
+        let context = provider_context(eval)?;
 
         let result = (|| -> anyhow::Result<()> {
             let matches: Vec<_> = context
@@ -280,20 +291,7 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
             Ok(())
         })();
 
-        match result {
-            Ok(()) => Ok(NoneType),
-            Err(error) => {
-                let Some(diagnostics) = context.diagnostics else {
-                    return Err(error);
-                };
-                diagnostics.borrow_mut().push(diagnostic_from_eval(
-                    eval,
-                    DiagnosticSeverity::Error,
-                    error.to_string(),
-                ));
-                Ok(NoneType)
-            }
-        }
+        record_or_return_error(eval, context.diagnostics, result)
     }
 
     fn file<'v>(
@@ -301,24 +299,12 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] content: String,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<NoneType> {
-        let context = eval
-            .extra
-            .ok_or_else(|| anyhow!("Evaluator context was not supplied."))?
-            .downcast_ref::<ProviderContext>()
-            .ok_or_else(|| anyhow!("Invalid evaluator context."))?;
+        let context = provider_context(eval)?;
 
         let result = (|| -> anyhow::Result<()> {
             let relative = Path::new(&path);
 
-            if path.is_empty()
-                || relative.is_absolute()
-                || relative.components().any(|component| {
-                    matches!(
-                        component,
-                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                    )
-                })
-            {
+            if path.is_empty() || !is_relative_within_root(relative) {
                 bail!("Generated file path `{path}` must stay within the project root.");
             }
 
@@ -354,22 +340,7 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
             Ok(())
         })();
 
-        match result {
-            Ok(()) => Ok(NoneType),
-            Err(error) => {
-                let Some(diagnostics) = context.diagnostics else {
-                    return Err(error);
-                };
-
-                diagnostics.borrow_mut().push(diagnostic_from_eval(
-                    eval,
-                    DiagnosticSeverity::Error,
-                    error.to_string(),
-                ));
-
-                Ok(NoneType)
-            }
-        }
+        record_or_return_error(eval, context.diagnostics, result)
     }
 
     fn template<'v>(
@@ -683,6 +654,8 @@ impl fmt::Display for LocatedStarlarkError {
 
 impl std::error::Error for LocatedStarlarkError {}
 
+/// Evaluates `.strata` Starlark modules against installed provider schemas and collects
+/// declared resources, provider configurations, and generated files.
 #[derive(Debug)]
 pub struct StarlarkEngine {
     globals: Globals,
@@ -694,18 +667,22 @@ pub struct StarlarkEngine {
 }
 
 impl StarlarkEngine {
+    /// Creates an engine rooted at `.` with no provider schemas.
     pub fn new() -> Self {
         Self::with_root(".")
     }
 
+    /// Creates an engine rooted at `root` with no provider schemas.
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
         Self::with_root_and_providers(root, BTreeMap::new())
     }
 
+    /// Creates an engine rooted at `.` with preloaded `providers`.
     pub fn with_providers(providers: BTreeMap<String, ProviderSchema>) -> Self {
         Self::with_root_and_providers(".", providers)
     }
 
+    /// Creates an engine rooted at `root` and registers Strata's built-in Starlark globals.
     pub fn with_root_and_providers(
         root: impl Into<PathBuf>,
         providers: BTreeMap<String, ProviderSchema>,
@@ -721,21 +698,37 @@ impl StarlarkEngine {
         }
     }
 
+    /// Returns a snapshot of all resources registered by the last evaluation.
     pub fn resource_definitions(&self) -> Vec<ResourceDefinition> {
         self.resources.borrow().values().cloned().collect()
     }
 
+    /// Parses and evaluates `main.strata` under the project root.
     pub fn parse(&self) -> Result<FrozenModule> {
         self.parse_file("main.strata")
     }
 
+    fn reset_state(&self) {
+        self.resources.borrow_mut().clear();
+        self.provider_configs.borrow_mut().clear();
+        self.generated_files.borrow_mut().clear();
+    }
+
+    pub fn provider_configurations(&self) -> BTreeMap<String, serde_json::Value> {
+        self.provider_configs.borrow().clone()
+    }
+
+    /// Parses and evaluates `path` relative to the project root, failing on the first error.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, path),
+        fields(entry = %path.as_ref().display())
+    )]
     pub fn parse_file(&self, path: impl AsRef<Path>) -> Result<FrozenModule> {
         let root = fs::canonicalize(&self.root)
             .with_context(|| format!("failed to resolve project root `{}`", self.root.display()))?;
         let entry = resolve_path(&root, path.as_ref())?;
-        self.resources.borrow_mut().clear();
-        self.provider_configs.borrow_mut().clear();
-        self.generated_files.borrow_mut().clear();
+        self.reset_state();
         let context = ProviderContext {
             root: &root,
             providers: &self.providers,
@@ -745,31 +738,40 @@ impl StarlarkEngine {
             diagnostics: None,
         };
 
-        self.evaluate_module(
+        let module = self.evaluate_module(
             &root,
             &entry,
             &context,
             &mut Vec::new(),
             &mut HashMap::new(),
             None,
-        )
+        )?;
+        tracing::debug!(
+            resources = self.resources.borrow().len(),
+            provider_configs = self.provider_configs.borrow().len(),
+            generated_files = self.generated_files.borrow().len(),
+            "Parsed Starlark configuration"
+        );
+        Ok(module)
     }
 
+    /// Evaluates `path` in diagnostic-collection mode, optionally substituting `source` from memory.
     pub fn analyze_file(
         &self,
         path: impl AsRef<Path>,
         source: Option<&str>,
     ) -> Vec<ValidationDiagnostic> {
         let source_override = source.map(|source| (path.as_ref().to_path_buf(), source.to_owned()));
-        self.analyze_file_with_sources(
-            path.as_ref(),
-            source_override
-                .as_ref()
-                .map(std::slice::from_ref)
-                .unwrap_or_default(),
-        )
+        self.analyze_file_with_sources(path.as_ref(), source_override.as_slice())
     }
 
+    /// Evaluates `path` and its `load()` dependencies using unsaved in-memory `sources` overrides,
+    /// accumulating schema and evaluation errors instead of aborting on the first global call failure.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, path, sources),
+        fields(entry = %path.as_ref().display(), overlay_count = sources.len())
+    )]
     pub fn analyze_file_with_sources(
         &self,
         path: impl AsRef<Path>,
@@ -803,9 +805,7 @@ impl StarlarkEngine {
                 return diagnostics;
             }
         };
-        self.resources.borrow_mut().clear();
-        self.provider_configs.borrow_mut().clear();
-        self.generated_files.borrow_mut().clear();
+        self.reset_state();
         let collector = RefCell::new(Vec::new());
         let context = ProviderContext {
             root: &root,
@@ -842,6 +842,11 @@ impl StarlarkEngine {
             diagnostics.push(diagnostic_from_error(&error, path.as_ref()));
         }
         diagnostics.extend(collector.into_inner());
+        tracing::debug!(
+            diagnostics = diagnostics.len(),
+            resources = self.resources.borrow().len(),
+            "Completed Starlark configuration analysis"
+        );
         diagnostics
     }
 
@@ -891,6 +896,7 @@ impl StarlarkEngine {
                 .with_context(|| format!("failed to read Starlark module `{}`", path.display()))?,
         };
         let display_path = display_module_path(root, path);
+        tracing::trace!(module = %display_path, "Evaluating Starlark module");
         let ast = AstModule::parse(&display_path, source, &Dialect::Standard)
             .map_err(|error| anyhow::Error::new(LocatedStarlarkError::new(error)))?;
 
@@ -935,15 +941,18 @@ impl Default for StarlarkEngine {
     }
 }
 
-fn resolve_path(root: &Path, path: &Path) -> Result<PathBuf> {
-    if path.is_absolute()
-        || path.components().any(|component| {
+fn is_relative_within_root(path: &Path) -> bool {
+    !path.is_absolute()
+        && !path.components().any(|component| {
             matches!(
                 component,
                 Component::ParentDir | Component::RootDir | Component::Prefix(_)
             )
         })
-    {
+}
+
+fn resolve_path(root: &Path, path: &Path) -> Result<PathBuf> {
+    if !is_relative_within_root(path) {
         bail!(
             "Starlark module path `{}` must stay within the project root",
             path.display()
@@ -1091,7 +1100,7 @@ mod tests {
         let syntax = engine.analyze_file("main.strata", Some("value = ("));
         assert_eq!(syntax.len(), 1);
         assert_eq!(syntax[0].file, PathBuf::from("main.strata"));
-        assert!(syntax[0].message.len() > 0);
+        assert!(!syntax[0].message.is_empty());
     }
 
     #[test]
@@ -1128,7 +1137,7 @@ mod tests {
         let diagnostics = engine.analyze_file("main.strata", Some("value = ("));
 
         assert_eq!(diagnostics.len(), 1);
-        assert!(diagnostics[0].message.len() > 0);
+        assert!(!diagnostics[0].message.is_empty());
     }
 
     #[test]

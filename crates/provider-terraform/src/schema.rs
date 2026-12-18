@@ -10,6 +10,8 @@ use crate::protocol::generated::{
     Schema, get_provider_schema::Response as GetProviderSchemaResponse, schema,
 };
 
+/// Translates a Terraform `GetProviderSchema` response into Strata's [`ProviderSchema`],
+/// preserving Terraform-only metadata (data sources, capabilities, schema version) in `metadata`.
 pub fn translate_provider_schema(response: &GetProviderSchemaResponse) -> Result<ProviderSchema> {
     let mut resource_schemas = BTreeMap::new();
     for (name, resource) in &response.resource_schemas {
@@ -58,6 +60,7 @@ pub fn translate_provider_schema(response: &GetProviderSchemaResponse) -> Result
     })
 }
 
+/// Translates a single Terraform block [`Schema`] into a Strata [`ResourceSchema`].
 pub fn translate_schema(schema: &Schema) -> Result<ResourceSchema> {
     let block = schema
         .block

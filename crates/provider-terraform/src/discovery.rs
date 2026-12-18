@@ -8,6 +8,7 @@ use serde::Deserialize;
 use strata_core::manifest::ProviderAddress;
 use tracing::{debug, info, warn};
 
+/// Discovered Terraform provider binary and its resolved metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerraformProviderInstallation {
     pub address: ProviderAddress,
@@ -26,6 +27,8 @@ struct ProviderManifest {
     executable: String,
 }
 
+/// Walks `root` recursively for executable provider binaries, inferring metadata from
+/// standard Terraform plugin layouts, binary filenames, or sidecar `manifest.toml` files.
 pub fn discover_providers(root: impl AsRef<Path>) -> Result<Vec<TerraformProviderInstallation>> {
     let root = root.as_ref();
     if !root.exists() {

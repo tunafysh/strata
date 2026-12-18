@@ -5,6 +5,7 @@ use tracing::info;
 
 mod tools;
 
+/// Serves the Strata MCP tools and resources over stdio for the given project directory (or `.`).
 pub async fn server(project: Option<impl AsRef<Path>>) -> Result<(), ErrorData> {
     let transport = stdio();
 

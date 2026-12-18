@@ -10,8 +10,6 @@ use std::{
 use strata_config::{DiagnosticSeverity, SourceRange, StarlarkEngine, ValidationDiagnostic};
 use strata_core::{
     config::StrataConfiguration,
-    manifest::{Manifest, ProviderAddress},
-    provider::Provider,
     resource::{
         OperationInput, OperationOutput, ResourceDefinition, ResourceOperation, ResourceState,
         ResourceType,
@@ -20,21 +18,26 @@ use strata_core::{
 };
 use strata_planner::{Plan, PlannedResourceChange, Planner, PlannerOperations};
 use strata_provider_runtime::{ProviderInstance, ProviderRuntime};
-use strata_provider_terraform::{
-    ProviderInstance as TerraformProviderInstance, discovery::discover_providers,
-};
+use strata_provider_terraform::ProviderInstance as TerraformProviderInstance;
 use thiserror::Error;
-use tokio::task::JoinSet;
 use tracing::instrument;
 
+use crate::providers::{
+    InstalledProvider, ProviderInfo, detect_providers, list_providers, provider_for_type,
+    provider_schemas_for_configuration,
+};
+
+/// Orchestrates configuration parsing, provider discovery/execution, planning, and state persistence for a Strata project.
 pub struct Engine {
     config_engine: StarlarkEngine,
     project_root: PathBuf,
     providers: Option<BTreeMap<String, InstalledProvider>>,
+    // Kept alive for the lifetime of instantiated WASM `ProviderInstance`s whose Store references this engine.
     _provider_runtime: Option<ProviderRuntime>,
     discover_providers: bool,
 }
 
+/// Progress update emitted after each resource operation succeeds during apply or destroy.
 #[derive(Debug, Clone)]
 pub struct ApplyProgress {
     pub marker: &'static str,
@@ -43,6 +46,7 @@ pub struct ApplyProgress {
     pub resource_type: ResourceType,
 }
 
+/// Counts of resources created, updated, and deleted during [`Engine::apply`].
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ApplySummary {
     pub created: usize,
@@ -50,12 +54,17 @@ pub struct ApplySummary {
     pub deleted: usize,
 }
 
-trait ProviderOperations: Send {
+pub trait ProviderOperations: Send {
     fn execute(
         &mut self,
         operation: ResourceOperation,
         input: OperationInput,
     ) -> Result<OperationOutput>;
+
+    fn configure<'a>(
+        &'a mut self,
+        config: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
     fn requires_replacement(
         &mut self,
@@ -88,6 +97,13 @@ impl ProviderOperations for ProviderInstance {
     ) -> Result<OperationOutput> {
         ProviderInstance::execute(self, operation, input)
     }
+
+    fn configure<'a>(
+        &'a mut self,
+        config: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move { self.configure(&serde_json::to_string(&config)?) })
+    }
 }
 
 impl ProviderOperations for TerraformProviderInstance {
@@ -107,6 +123,13 @@ impl ProviderOperations for TerraformProviderInstance {
             );
         }
         result
+    }
+
+    fn configure<'a>(
+        &'a mut self,
+        config: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move { self.configure_async(&config).await })
     }
 
     fn requires_replacement(
@@ -153,10 +176,12 @@ impl std::fmt::Debug for Engine {
 }
 
 impl Engine {
+    /// Creates an engine rooted at the current working directory.
     pub fn new() -> Result<Self> {
         Self::from_project_root(".")
     }
 
+    /// Creates an engine rooted at `root`, deferring provider loading until configuration or execution runs.
     pub fn from_project_root(root: impl AsRef<Path>) -> Result<Self> {
         let root = fs::canonicalize(root.as_ref()).context("failed to resolve project root")?;
 
@@ -180,23 +205,25 @@ impl Engine {
         }
     }
 
+    /// Initializes `.strata/` directories, default `config.toml`, empty `state.json`, and `main.strata` under `project_root`.
     #[instrument(name = "Project Initialization", err)]
     pub fn init(&self) -> Result<(), EngineError> {
         tracing::info!("Initializing Strata Project");
 
-        if Path::new(".strata").exists() {
+        let strata_dir = self.project_root.join(".strata");
+        if strata_dir.exists() {
             return Err(EngineError::AlreadyInitialized);
         }
 
         tracing::debug!("Creating project directories");
 
-        fs::create_dir_all(".strata")?;
-        fs::create_dir_all(&Path::new(".strata").join("providers"))?;
-        fs::create_dir_all(&Path::new(".strata").join("terraform-providers"))?;
+        fs::create_dir_all(&strata_dir)?;
+        fs::create_dir_all(strata_dir.join("providers"))?;
+        fs::create_dir_all(strata_dir.join("terraform-providers"))?;
 
-        let state = Path::new(".strata").join("state.json");
-        let main = Path::new("main.strata");
-        let config = Path::new(".strata").join("config.toml");
+        let state = strata_dir.join("state.json");
+        let main = self.project_root.join("main.strata");
+        let config = strata_dir.join("config.toml");
 
         if !state.exists() {
             fs::write(state, "{\n\t\"version\": 1\n}")?;
@@ -218,16 +245,42 @@ impl Engine {
         Ok(())
     }
 
+    /// Lists installed WASM and Terraform providers without instantiating or launching them.
     pub fn providers(&self) -> Result<Vec<ProviderInfo>> {
         list_providers(&self.project_root)
     }
 
+    /// Loads providers (if enabled) and evaluates `main.strata` into resource definitions.
+    #[tracing::instrument(level = "debug", skip(self))]
     pub async fn parse_configuration(&mut self) -> Result<Vec<ResourceDefinition>> {
         self.load_providers().await?;
         self.config_engine.parse()?;
-        Ok(self.config_engine.resource_definitions())
+
+        let configurations = self.config_engine.provider_configurations();
+
+        if let Some(providers) = &mut self.providers {
+            for (name, provider) in providers {
+                if let Some(instance) = &mut provider.instance {
+                    let config = configurations
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+
+                    instance
+                        .configure(config)
+                        .await
+                        .with_context(|| format!("failed to configure provider `{name}`"))?;
+                }
+            }
+        }
+
+        let definitions = self.config_engine.resource_definitions();
+        tracing::debug!(resources = definitions.len(), "Parsed configuration");
+        Ok(definitions)
     }
 
+    /// Validates project configuration, failing if any diagnostic has `Error` severity.
+    #[tracing::instrument(level = "debug", skip(self))]
     pub async fn validate(&mut self) -> Result<()> {
         let diagnostics = self.analyze_configuration(&[]).await;
         let errors = diagnostics
@@ -235,11 +288,19 @@ impl Engine {
             .filter(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
             .count();
         if errors > 0 {
+            tracing::warn!(errors, "Configuration validation failed");
             bail!("configuration validation reported {errors} errors");
         }
+        tracing::info!("Configuration validation succeeded");
         Ok(())
     }
 
+    /// Loads providers, analyzes `main.strata` with optional unsaved `sources` overlays, and shuts providers down.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, sources),
+        fields(overlay_count = sources.len())
+    )]
     pub async fn analyze_configuration(
         &mut self,
         sources: &[(PathBuf, String)],
@@ -267,9 +328,14 @@ impl Engine {
         diagnostics
     }
 
+    #[tracing::instrument(level = "debug", skip(self))]
     async fn load_providers(&mut self) -> Result<()> {
         if self.discover_providers && self.providers.is_none() {
             let (provider_runtime, providers) = detect_providers(&self.project_root).await?;
+            tracing::info!(
+                provider_count = providers.len(),
+                "Loaded installed providers"
+            );
             let provider_schemas = providers
                 .iter()
                 .map(|(name, provider)| (name.clone(), provider.schema.clone()))
@@ -287,15 +353,20 @@ impl Engine {
         Ok(())
     }
 
+    /// Computes an execution [`Plan`] by comparing parsed configuration against `.strata/state.json`
+    /// and querying providers for replacement requirements on updates.
+    #[tracing::instrument(level = "debug", skip(self))]
     pub async fn plan(&mut self) -> Result<Plan> {
         let (_, _, plan) = self.planning_inputs().await?;
         Ok(plan)
     }
 
+    /// Plans and applies infrastructure changes, persisting state after each completed operation.
     pub async fn apply(&mut self) -> Result<ApplySummary> {
         self.apply_with_progress(|_| {}).await
     }
 
+    /// Plans and applies infrastructure changes, invoking `on_success` after each resource change.
     pub async fn apply_with_progress(
         &mut self,
         on_success: impl FnMut(&ApplyProgress),
@@ -304,6 +375,11 @@ impl Engine {
             .await
     }
 
+    /// Plans and applies infrastructure changes with status stage updates and per-resource callbacks.
+    ///
+    /// Replacements destroy the prior resource first, persist its removal, then create the replacement;
+    /// if creation fails, it attempts to restore the prior resource and reports whether restoration succeeded.
+    #[tracing::instrument(level = "info", skip(self, on_success, on_status))]
     pub async fn apply_with_progress_and_status(
         &mut self,
         mut on_success: impl FnMut(&ApplyProgress),
@@ -423,17 +499,18 @@ impl Engine {
                     Err(error) => {
                         let error =
                             redact_sensitive_values(&format!("{error:#}"), &sensitive_values);
+                        tracing::warn!(
+                            resource_id = %change.resource_id.0,
+                            provider = provider_name,
+                            error = %error,
+                            "Replacement create failed; attempting to restore prior resource"
+                        );
+                        let restore_sensitive_attributes =
+                            restore_definition.sensitive_attributes.clone();
+                        let restore_dependencies = restore_definition.depends_on.clone();
                         let restore_input = OperationInput::Create {
                             definition: restore_definition,
                         };
-                        let (restore_sensitive_attributes, restore_dependencies) =
-                            match &restore_input {
-                                OperationInput::Create { definition } => (
-                                    definition.sensitive_attributes.clone(),
-                                    definition.depends_on.clone(),
-                                ),
-                                _ => unreachable!("restore input is a create operation"),
-                            };
                         let restore_sensitive_values = sensitive_values_from_input(&restore_input);
                         let restore_result = self
                             .execute_provider(
@@ -447,6 +524,11 @@ impl Engine {
                                 if let Err(restore_error) =
                                     validate_operation_state(&restored_state, change)
                                 {
+                                    tracing::error!(
+                                        resource_id = %change.resource_id.0,
+                                        provider = provider_name,
+                                        "Restored resource returned invalid state after replacement failure"
+                                    );
                                     bail!(
                                         "failed to create replacement for resource `{}` using provider `{provider_name}`: {error}; restoring the prior resource returned invalid state: {restore_error}; the state records its absence",
                                         change.resource_id.0
@@ -461,6 +543,11 @@ impl Engine {
                                         change.resource_id.0
                                     )
                                 })?;
+                                tracing::info!(
+                                    resource_id = %change.resource_id.0,
+                                    provider = provider_name,
+                                    "Restored prior resource after replacement creation failure"
+                                );
                                 bail!(
                                     "failed to create replacement for resource `{}` using provider `{provider_name}`: {error}; the prior resource was restored",
                                     change.resource_id.0
@@ -474,6 +561,12 @@ impl Engine {
                                 let restore_error = redact_sensitive_values(
                                     &format!("{restore_error:#}"),
                                     &restore_sensitive_values,
+                                );
+                                tracing::error!(
+                                    resource_id = %change.resource_id.0,
+                                    provider = provider_name,
+                                    error = %restore_error,
+                                    "Failed to restore prior resource after replacement failure"
                                 );
                                 bail!(
                                     "failed to create replacement for resource `{}` using provider `{provider_name}`: {error}; restoring the prior resource also failed: {restore_error}; the state records its absence",
@@ -524,14 +617,16 @@ impl Engine {
                 .input
                 .ok_or_else(|| anyhow::anyhow!("planned operation has no provider input"))?;
             let sensitive_values = sensitive_values_from_input(&input);
-            let desired_sensitive_attributes = match &input {
-                OperationInput::Create { definition } => {
-                    Some(definition.sensitive_attributes.clone())
-                }
-                OperationInput::Update { desired, .. } => {
-                    Some(desired.sensitive_attributes.clone())
-                }
-                OperationInput::Delete { .. } | OperationInput::Read { .. } => None,
+            let (desired_sensitive_attributes, desired_depends_on) = match &input {
+                OperationInput::Create { definition } => (
+                    Some(definition.sensitive_attributes.clone()),
+                    definition.depends_on.clone(),
+                ),
+                OperationInput::Update { desired, .. } => (
+                    Some(desired.sensitive_attributes.clone()),
+                    desired.depends_on.clone(),
+                ),
+                OperationInput::Delete { .. } | OperationInput::Read { .. } => (None, Vec::new()),
             };
 
             let output = self
@@ -548,25 +643,15 @@ impl Engine {
             match (operation, output) {
                 (ResourceOperation::Create, OperationOutput::Create(mut state)) => {
                     validate_operation_state(&state, change)?;
-                    state.sensitive_attributes =
-                        desired_sensitive_attributes.clone().unwrap_or_default();
-                    state.depends_on = desired
-                        .iter()
-                        .find(|definition| definition.address == change.resource_id)
-                        .map(|definition| definition.depends_on.clone())
-                        .unwrap_or_default();
+                    state.sensitive_attributes = desired_sensitive_attributes.unwrap_or_default();
+                    state.depends_on = desired_depends_on;
                     resources.push(state);
                     summary.created += 1;
                 }
                 (ResourceOperation::Update, OperationOutput::Update(mut state)) => {
                     validate_operation_state(&state, change)?;
-                    state.sensitive_attributes =
-                        desired_sensitive_attributes.clone().unwrap_or_default();
-                    state.depends_on = desired
-                        .iter()
-                        .find(|definition| definition.address == change.resource_id)
-                        .map(|definition| definition.depends_on.clone())
-                        .unwrap_or_default();
+                    state.sensitive_attributes = desired_sensitive_attributes.unwrap_or_default();
+                    state.depends_on = desired_depends_on;
                     let state_index = resources
                         .iter()
                         .position(|state| state.address == change.resource_id)
@@ -620,13 +705,21 @@ impl Engine {
             });
         }
 
+        tracing::info!(
+            created = summary.created,
+            updated = summary.updated,
+            deleted = summary.deleted,
+            "Apply completed"
+        );
         Ok(summary)
     }
 
+    /// Destroys all resources tracked in `.strata/state.json` in reverse dependency order.
     pub async fn destroy(&mut self) -> Result<usize> {
         self.destroy_with_progress(|_| {}).await
     }
 
+    /// Destroys all tracked resources, invoking `on_success` after each deletion.
     pub async fn destroy_with_progress(
         &mut self,
         on_success: impl FnMut(&ApplyProgress),
@@ -635,6 +728,8 @@ impl Engine {
             .await
     }
 
+    /// Destroys all tracked resources in reverse dependency order, skipping resources whose dependents failed to delete.
+    #[tracing::instrument(level = "info", skip(self, on_success, on_status))]
     pub async fn destroy_with_progress_and_status(
         &mut self,
         mut on_success: impl FnMut(&ApplyProgress),
@@ -762,6 +857,11 @@ impl Engine {
         }
 
         if !failures.is_empty() {
+            tracing::warn!(
+                destroyed = deleted,
+                failures = failures.len(),
+                "Destroy partially completed with failures"
+            );
             bail!(
                 "destroy partially completed: {deleted} of {} resources destroyed; {} failure(s):\n{}",
                 deleted + failures.len(),
@@ -773,15 +873,16 @@ impl Engine {
                     .join("\n")
             );
         }
+        tracing::info!(destroyed = deleted, "Destroy completed");
         Ok(deleted)
     }
 
-    async fn execute_provider(
+    async fn run_provider_task<T: Send + 'static>(
         &mut self,
         provider_name: &str,
-        operation: ResourceOperation,
-        input: OperationInput,
-    ) -> Result<OperationOutput> {
+        task_label: &str,
+        operation: impl FnOnce(&mut dyn ProviderOperations) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let mut instance = self
             .providers
             .as_mut()
@@ -790,18 +891,36 @@ impl Engine {
             .instance
             .take()
             .ok_or_else(|| anyhow::anyhow!("provider `{provider_name}` is already executing"))?;
-        let (returned_instance, result) = tokio::task::spawn_blocking(move || {
-            let result = instance.execute(operation, input);
+        let result = tokio::task::spawn_blocking(move || {
+            let result = operation(instance.as_mut());
             (instance, result)
         })
         .await
         .context("provider operation task failed")?;
+        let (returned_instance, operation_result) = result;
         self.providers
             .as_mut()
             .and_then(|providers| providers.get_mut(provider_name))
             .ok_or_else(|| anyhow::anyhow!("installed provider `{provider_name}` disappeared"))?
             .instance = Some(returned_instance);
-        result
+        operation_result.with_context(|| format!("{task_label} failed"))
+    }
+
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, input),
+        fields(provider = provider_name, ?operation)
+    )]
+    async fn execute_provider(
+        &mut self,
+        provider_name: &str,
+        operation: ResourceOperation,
+        input: OperationInput,
+    ) -> Result<OperationOutput> {
+        self.run_provider_task(provider_name, "provider operation task", move |instance| {
+            instance.execute(operation, input)
+        })
+        .await
     }
 
     async fn provider_requires_replacement(
@@ -810,27 +929,10 @@ impl Engine {
         current: ResourceState,
         desired: ResourceDefinition,
     ) -> Result<bool> {
-        let provider = self
-            .providers
-            .as_mut()
-            .and_then(|providers| providers.get_mut(provider_name))
-            .ok_or_else(|| anyhow::anyhow!("installed provider `{provider_name}` disappeared"))?;
-        let mut instance = provider
-            .instance
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("provider `{provider_name}` is already executing"))?;
-        let (returned_instance, result) = tokio::task::spawn_blocking(move || {
-            let result = instance.requires_replacement(&current, &desired);
-            (instance, result)
+        self.run_provider_task(provider_name, "provider planning task", move |instance| {
+            instance.requires_replacement(&current, &desired)
         })
         .await
-        .context("provider planning task failed")?;
-        self.providers
-            .as_mut()
-            .and_then(|providers| providers.get_mut(provider_name))
-            .ok_or_else(|| anyhow::anyhow!("installed provider `{provider_name}` disappeared"))?
-            .instance = Some(returned_instance);
-        result
     }
 
     fn execution_plan(
@@ -984,6 +1086,12 @@ impl Engine {
                     })?
             };
             if requires_replacement {
+                tracing::debug!(
+                    resource_id = %change.resource_id.0,
+                    resource_type = %change.resource_type.0,
+                    schema_driven = schema_requires_replacement,
+                    "Upgraded planned update to replacement"
+                );
                 change.operation = PlannerOperations::Replace;
             }
         }
@@ -991,10 +1099,13 @@ impl Engine {
         Ok((desired, resources, plan))
     }
 
+    /// Shuts down any active provider instances (notably Terraform plugin child processes).
+    #[tracing::instrument(level = "debug", skip(self))]
     pub async fn shutdown_providers(&mut self) -> Result<()> {
         let Some(providers) = self.providers.as_mut() else {
             return Ok(());
         };
+        tracing::debug!(provider_count = providers.len(), "Shutting down providers");
         let mut errors = Vec::new();
         for (name, provider) in providers {
             let Some(instance) = provider.instance.as_mut() else {
@@ -1006,11 +1117,16 @@ impl Engine {
             }
         }
         if !errors.is_empty() {
+            tracing::warn!(
+                error_count = errors.len(),
+                "Provider shutdown reported errors"
+            );
             bail!("failed to shut down providers: {}", errors.join("; "));
         }
         Ok(())
     }
 
+    #[tracing::instrument(level = "debug", skip(self))]
     fn load_state(&self) -> Result<Vec<ResourceState>> {
         let state_path = self.project_root.join(".strata/state.json");
         let state_contents = fs::read_to_string(&state_path)
@@ -1032,366 +1148,22 @@ impl Engine {
                 .iter()
                 .any(|name| resource.attributes.contains_key(name))
         }) {
+            tracing::warn!("Stripping sensitive attribute values from persisted state file");
             persist_state(&state_path, &state.resources)
                 .context("failed to remove sensitive values from persisted state")?;
         }
 
+        tracing::debug!(resources = state.resources.len(), "Loaded state file");
         Ok(state.resources)
     }
 }
 
+/// JSON schema for `.strata/state.json`.
 #[derive(Deserialize, Serialize)]
 pub struct StateFile {
     version: u32,
     #[serde(default)]
     resources: Vec<ResourceState>,
-}
-
-pub struct InstalledProvider {
-    schema: ProviderSchema,
-    instance: Option<Box<dyn ProviderOperations + Send>>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct ProviderInfo {
-    pub address: ProviderAddress,
-    pub version: String,
-}
-
-fn list_providers(root: &Path) -> Result<Vec<ProviderInfo>> {
-    let providers_dir = root.join(".strata/providers");
-    if providers_dir.exists() && !providers_dir.is_dir() {
-        bail!(
-            "provider installation path `{}` is not a directory",
-            providers_dir.display()
-        );
-    }
-
-    let mut providers = Vec::new();
-    if providers_dir.is_dir() {
-        let mut provider_dirs = fs::read_dir(&providers_dir)
-            .with_context(|| format!("failed to read `{}`", providers_dir.display()))?
-            .map(|entry| {
-                entry.map(|entry| entry.path()).with_context(|| {
-                    format!("failed to read an entry in `{}`", providers_dir.display())
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        provider_dirs.retain(|path| path.is_dir());
-        provider_dirs.sort();
-
-        for provider_dir in provider_dirs {
-            let manifest_path = provider_dir.join("manifest.toml");
-            let manifest = Manifest::from_file(&manifest_path).with_context(|| {
-                format!(
-                    "failed to load provider manifest `{}`",
-                    manifest_path.display()
-                )
-            })?;
-            manifest.validate().with_context(|| {
-                format!("invalid provider manifest `{}`", manifest_path.display())
-            })?;
-            if !provider_dir.join("provider.wasm").is_file() {
-                bail!(
-                    "provider component `{}` is missing `provider.wasm`",
-                    provider_dir.display()
-                );
-            }
-
-            providers.push(ProviderInfo {
-                address: manifest.address,
-                version: manifest.version,
-            });
-        }
-    }
-
-    let mut seen_executables = std::collections::BTreeSet::new();
-    for terraform_root in terraform_provider_roots(root) {
-        for installation in discover_providers(&terraform_root).with_context(|| {
-            format!(
-                "failed to discover Terraform providers in `{}`",
-                terraform_root.display()
-            )
-        })? {
-            let executable = fs::canonicalize(&installation.executable).with_context(|| {
-                format!(
-                    "failed to resolve Terraform provider `{}`",
-                    installation.executable.display()
-                )
-            })?;
-            if seen_executables.insert(executable) {
-                providers.push(ProviderInfo {
-                    address: installation.address,
-                    version: installation.version,
-                });
-            }
-        }
-    }
-
-    providers.sort_by(|left, right| {
-        (&left.address, &left.version).cmp(&(&right.address, &right.version))
-    });
-    Ok(providers)
-}
-
-fn terraform_provider_roots(root: &Path) -> Vec<PathBuf> {
-    let mut roots = vec![
-        root.join(".terraform/providers"),
-        root.join(".strata/terraform-providers"),
-    ];
-    if let Some(paths) = std::env::var_os("STRATA_TERRAFORM_PROVIDER_DIRS") {
-        roots.extend(std::env::split_paths(&paths));
-    }
-    roots
-}
-
-async fn detect_providers(
-    root: &Path,
-) -> Result<(Option<ProviderRuntime>, BTreeMap<String, InstalledProvider>)> {
-    let providers_dir = root.join(".strata/providers");
-    if providers_dir.exists() && !providers_dir.is_dir() {
-        bail!(
-            "provider installation path `{}` is not a directory",
-            providers_dir.display()
-        );
-    }
-
-    let mut providers = BTreeMap::new();
-    let mut provider_runtime = None;
-    if providers_dir.is_dir() {
-        let mut provider_dirs = fs::read_dir(&providers_dir)
-            .with_context(|| format!("failed to read `{}`", providers_dir.display()))?
-            .map(|entry| {
-                entry.map(|entry| entry.path()).with_context(|| {
-                    format!("failed to read an entry in `{}`", providers_dir.display())
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        provider_dirs.retain(|path| path.is_dir());
-        provider_dirs.sort();
-
-        if !provider_dirs.is_empty() {
-            let runtime =
-                ProviderRuntime::new().context("failed to initialize provider runtime")?;
-            for provider_dir in provider_dirs {
-                let provider = Provider::from_dir(&provider_dir, root).with_context(|| {
-                    format!("failed to load provider from `{}`", provider_dir.display())
-                })?;
-                let provider_name = provider.manifest.address.name.clone();
-                let mut instance = runtime
-                    .instantiate(provider)
-                    .with_context(|| format!("failed to instantiate provider `{provider_name}`"))?;
-                let schema_json = instance.get_schema().with_context(|| {
-                    format!("failed to get schema from provider `{provider_name}`")
-                })?;
-                let schema = serde_json::from_str(&schema_json).with_context(|| {
-                    format!("provider `{provider_name}` returned an invalid schema")
-                })?;
-
-                if providers
-                    .insert(
-                        provider_name.clone(),
-                        InstalledProvider {
-                            schema,
-                            instance: Some(Box::new(instance)),
-                        },
-                    )
-                    .is_some()
-                {
-                    bail!("multiple installed providers have the name `{provider_name}`");
-                }
-            }
-            provider_runtime = Some(runtime);
-        }
-    }
-
-    let terraform_configs = match std::env::var("STRATA_TERRAFORM_PROVIDER_CONFIGS") {
-        Ok(contents) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&contents)
-            .context("STRATA_TERRAFORM_PROVIDER_CONFIGS must be a JSON object keyed by provider source or name")?,
-        Err(std::env::VarError::NotPresent) => serde_json::Map::new(),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            bail!("STRATA_TERRAFORM_PROVIDER_CONFIGS is not valid Unicode")
-        }
-    };
-    let mut used_terraform_configs = std::collections::BTreeSet::new();
-    let mut seen_executables = std::collections::BTreeSet::new();
-    let mut terraform_launches = JoinSet::new();
-    for terraform_root in terraform_provider_roots(root) {
-        if !terraform_root.exists() {
-            continue;
-        }
-        for installation in discover_providers(&terraform_root).with_context(|| {
-            format!(
-                "failed to discover Terraform providers in `{}`",
-                terraform_root.display()
-            )
-        })? {
-            let executable = fs::canonicalize(&installation.executable).with_context(|| {
-                format!(
-                    "failed to resolve Terraform provider `{}`",
-                    installation.executable.display()
-                )
-            })?;
-            if !seen_executables.insert(executable) {
-                continue;
-            }
-            let source = installation.address.to_string();
-            let name = &installation.address.name;
-
-            let source_config = terraform_configs.get(&source);
-            let name_config = terraform_configs.get(name);
-            let (config_key, provider_config) = match source_config.or(name_config) {
-                Some(config) => {
-                    if !config.is_object() {
-                        bail!(
-                            "Terraform provider configuration for `{}` must be a JSON object",
-                            format!(
-                                "{}/{}",
-                                installation.address.author, installation.address.name
-                            )
-                        );
-                    }
-                    let key = if source_config.is_some() {
-                        &installation.address.to_string()
-                    } else {
-                        installation.address.name.as_str()
-                    };
-                    (Some(key.to_owned()), config.clone())
-                }
-                None => (None, serde_json::json!({})),
-            };
-            if let Some(config_key) = config_key {
-                used_terraform_configs.insert(config_key);
-            }
-            let version = installation.version.clone();
-            terraform_launches.spawn(async move {
-                let mut instance =
-                    TerraformProviderInstance::launch_with_config(installation, provider_config)
-                        .await
-                        .with_context(|| {
-                            format!("failed to launch Terraform provider `{source}`")
-                        })?;
-                let startup_diagnostics = instance.take_diagnostics();
-                Ok::<_, anyhow::Error>((source, version, instance, startup_diagnostics))
-            });
-        }
-    }
-
-    while let Some(result) = terraform_launches.join_next().await {
-        let (source, version, instance, startup_diagnostics) =
-            result.context("Terraform provider startup task failed")??;
-        if !startup_diagnostics.is_empty() {
-            tracing::warn!(
-                provider = %source,
-                diagnostic_count = startup_diagnostics.len(),
-                "Terraform provider returned startup warnings"
-            );
-        }
-        let schema = instance.schema().clone();
-        let provider_key = format!(
-            "terraform:{}@{}",
-            source,
-            if version.is_empty() {
-                "unknown"
-            } else {
-                &version
-            }
-        );
-        if providers
-            .insert(
-                provider_key.clone(),
-                InstalledProvider {
-                    schema,
-                    instance: Some(Box::new(instance)),
-                },
-            )
-            .is_some()
-        {
-            bail!("multiple installed providers have the identity `{provider_key}`");
-        }
-    }
-    if let Some(unused_config) = terraform_configs
-        .keys()
-        .find(|key| !used_terraform_configs.contains(*key))
-    {
-        bail!(
-            "Terraform provider configuration has no matching installed provider `{unused_config}`"
-        );
-    }
-
-    Ok((provider_runtime, providers))
-}
-
-fn provider_for_type(
-    providers: &BTreeMap<String, InstalledProvider>,
-    resource_type: &ResourceType,
-) -> Result<String> {
-    let matches = providers
-        .iter()
-        .filter(|(_, provider)| {
-            provider
-                .schema
-                .resource_schemas
-                .contains_key(&resource_type.0)
-        })
-        .map(|(name, _)| name.clone())
-        .collect::<Vec<_>>();
-
-    match preferred_provider_name(&matches) {
-        Some(name) => Ok(name.to_owned()),
-        None if matches.is_empty() => bail!(
-            "no installed provider supports resource type `{}`",
-            resource_type.0
-        ),
-        None => bail!(
-            "resource type `{}` is supported by multiple installed providers",
-            resource_type.0
-        ),
-    }
-}
-
-fn provider_schemas_for_configuration(
-    mut schemas: BTreeMap<String, ProviderSchema>,
-) -> BTreeMap<String, ProviderSchema> {
-    let mut providers_by_resource = BTreeMap::<String, Vec<String>>::new();
-    for (provider_name, schema) in &schemas {
-        for resource_type in schema.resource_schemas.keys() {
-            providers_by_resource
-                .entry(resource_type.clone())
-                .or_default()
-                .push(provider_name.clone());
-        }
-    }
-
-    for (resource_type, provider_names) in providers_by_resource {
-        if let Some(preferred) = preferred_provider_name(&provider_names).map(str::to_owned) {
-            for provider_name in provider_names {
-                if provider_name != preferred
-                    && let Some(schema) = schemas.get_mut(&provider_name)
-                {
-                    schema.resource_schemas.remove(&resource_type);
-                }
-            }
-        }
-    }
-
-    schemas
-}
-
-fn preferred_provider_name(provider_names: &[String]) -> Option<&str> {
-    match provider_names {
-        [provider_name] => Some(provider_name),
-        _ => {
-            let terraform_providers = provider_names
-                .iter()
-                .filter(|provider_name| provider_name.starts_with("terraform:"))
-                .collect::<Vec<_>>();
-            match terraform_providers.as_slice() {
-                [provider_name] => Some(provider_name),
-                _ => None,
-            }
-        }
-    }
 }
 
 fn sensitive_values_from_input(input: &OperationInput) -> Vec<String> {
@@ -1585,9 +1357,12 @@ fn validate_operation_state(state: &ResourceState, change: &PlannedResourceChang
     Ok(())
 }
 
+// Strip values of attributes marked sensitive before writing state to disk so secrets
+// are never persisted in `.strata/state.json`.
 fn persist_state(path: &Path, resources: &[ResourceState]) -> Result<()> {
     static NEXT_TEMP_FILE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+    let resource_count = resources.len();
     let resources = resources
         .iter()
         .cloned()
@@ -1633,13 +1408,14 @@ fn persist_state(path: &Path, resources: &[ResourceState]) -> Result<()> {
     })();
 
     if result.is_err() && temp_path.exists() {
-        fs::remove_file(&temp_path).with_context(|| {
-            format!("failed to remove temporary state `{}`", temp_path.display())
-        })?;
+        let _ = fs::remove_file(&temp_path);
+    } else if result.is_ok() {
+        tracing::debug!(resources = resource_count, "Persisted state file");
     }
     result
 }
 
+/// Errors returned by [`Engine::init`].
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error("Project already initialized.")]

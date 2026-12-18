@@ -51,9 +51,26 @@ fn load_with_auth_key_path(
 
     let auth_key = load_or_create_auth_key(auth_key_path)?;
     match load_cached_component(engine, &cache_path, &key, &auth_key) {
-        Ok(Some(component)) => Ok(component),
-        Ok(None) => compile_and_cache(engine, wasm_path, &wasm, &cache_path, &key, &auth_key),
+        Ok(Some(component)) => {
+            tracing::debug!(
+                wasm_path = %wasm_path.display(),
+                "Loaded precompiled provider component from cache"
+            );
+            Ok(component)
+        }
+        Ok(None) => {
+            tracing::debug!(
+                wasm_path = %wasm_path.display(),
+                "Provider cache miss; compiling component"
+            );
+            compile_and_cache(engine, wasm_path, &wasm, &cache_path, &key, &auth_key)
+        }
         Err(cache_error) => {
+            tracing::warn!(
+                wasm_path = %wasm_path.display(),
+                error = %cache_error,
+                "Cached provider artifact was unusable; recompiling component"
+            );
             remove_stale_cache(&cache_path)?;
             compile_and_cache(engine, wasm_path, &wasm, &cache_path, &key, &auth_key).with_context(
                 || {

@@ -4,7 +4,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,6 +13,9 @@ use zip::ZipArchive;
 
 use strata_core::{DownloadProgress, manifest::ProviderAddress};
 
+use crate::{download_bytes, ensure_trailing_slash};
+
+/// Installed Terraform provider binary metadata persisted under `.strata/terraform-providers/`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerraformProviderInstallation {
     pub address: ProviderAddress,
@@ -28,11 +30,13 @@ struct DiscoveryDocument {
     providers_v1: Option<String>,
 }
 
+/// Available versions returned by a Terraform registry's `/versions` endpoint.
 #[derive(Debug, Deserialize)]
 pub struct TerraformProviderVersions {
     pub versions: Vec<TerraformProviderVersion>,
 }
 
+/// Version entry and supported platforms advertised by a Terraform registry.
 #[derive(Debug, Deserialize)]
 pub struct TerraformProviderVersion {
     pub version: String,
@@ -44,12 +48,14 @@ pub struct TerraformProviderVersion {
     pub platforms: Vec<TerraformPlatform>,
 }
 
+/// Target OS and CPU architecture pair (for example `linux` / `amd64`).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct TerraformPlatform {
     pub os: String,
     pub arch: String,
 }
 
+/// Download location and expected SHA-256 checksum for a Terraform provider archive.
 #[derive(Debug, Deserialize)]
 pub struct TerraformProviderPackage {
     pub protocols: Vec<String>,
@@ -61,11 +67,13 @@ pub struct TerraformProviderPackage {
     // Additional fields returned by the registry are ignored for now.
 }
 
+/// HTTP client implementing the Terraform Provider Registry Protocol v1.
 pub struct TerraformRegistryClient {
     client: Client,
 }
 
 impl TerraformRegistryClient {
+    /// Creates a new client with default HTTP settings.
     pub fn new() -> Self {
         Self {
             client: Client::new(),
@@ -76,29 +84,41 @@ impl TerraformRegistryClient {
     // 1. SERVICE DISCOVERY
     // ---------------------------------------------------------
 
+    /// Resolves the `providers.v1` service base URL from `https://<registry>/.well-known/terraform.json`.
+    #[tracing::instrument(level = "debug", skip(self), fields(registry = %address.registry))]
     pub async fn discover(&self, address: &ProviderAddress) -> Result<Url> {
         let discovery_url = Url::parse(&format!(
             "https://{}/.well-known/terraform.json",
             address.registry
-        ))?;
+        ))
+        .with_context(|| format!("invalid Terraform registry host `{}`", address.registry))?;
 
         let response = self
             .client
-            .get(discovery_url)
+            .get(discovery_url.clone())
             .send()
-            .await?
-            .error_for_status()?;
+            .await
+            .with_context(|| format!("failed to query Terraform discovery at `{discovery_url}`"))?
+            .error_for_status()
+            .with_context(|| {
+                format!("Terraform discovery endpoint `{discovery_url}` returned an error")
+            })?;
 
         // Use the final URL in case discovery redirected.
         let final_url = response.url().clone();
 
-        let document: DiscoveryDocument = response.json().await?;
+        let document: DiscoveryDocument = response
+            .json()
+            .await
+            .with_context(|| format!("invalid discovery document from `{final_url}`"))?;
 
         let service_url = document
             .providers_v1
             .context("Registry does not advertise providers.v1")?;
 
-        let service_url = final_url.join(&service_url)?;
+        let service_url = final_url
+            .join(&service_url)
+            .with_context(|| format!("invalid providers.v1 service URL `{service_url}`"))?;
 
         Ok(ensure_trailing_slash(service_url))
     }
@@ -107,6 +127,8 @@ impl TerraformRegistryClient {
     // 2. VERSION LOOKUP
     // ---------------------------------------------------------
 
+    /// Queries available versions for `address` from its Terraform registry.
+    #[tracing::instrument(level = "debug", skip(self), fields(provider = %address))]
     pub async fn fetch_versions(
         &self,
         address: &ProviderAddress,
@@ -115,15 +137,33 @@ impl TerraformRegistryClient {
 
         let url = endpoint(&base_url, &[&address.author, &address.name, "versions"])?;
 
-        let response = self.client.get(url).send().await?.error_for_status()?;
+        let response = self
+            .client
+            .get(url.clone())
+            .send()
+            .await
+            .with_context(|| format!("failed to fetch versions for `{address}` from `{url}`"))?
+            .error_for_status()
+            .with_context(|| {
+                format!("registry returned an error fetching versions for `{address}`")
+            })?;
 
-        Ok(response.json().await?)
+        response
+            .json()
+            .await
+            .with_context(|| format!("invalid version list returned for `{address}`"))
     }
 
     // ---------------------------------------------------------
     // 3. PACKAGE LOOKUP
     // ---------------------------------------------------------
 
+    /// Fetches download metadata and checksum for a specific `version` and `os`/`arch`.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self),
+        fields(provider = %address, version, os, arch)
+    )]
     pub async fn fetch_package(
         &self,
         address: &ProviderAddress,
@@ -145,9 +185,24 @@ impl TerraformRegistryClient {
             ],
         )?;
 
-        let response = self.client.get(url).send().await?.error_for_status()?;
+        let response = self
+            .client
+            .get(url.clone())
+            .send()
+            .await
+            .with_context(|| {
+                format!("failed to fetch package metadata for `{address}` {version} from `{url}`")
+            })?
+            .error_for_status()
+            .with_context(|| {
+                format!(
+                    "registry returned an error fetching package metadata for `{address}` {version}"
+                )
+            })?;
 
-        let package: TerraformProviderPackage = response.json().await?;
+        let package: TerraformProviderPackage = response.json().await.with_context(|| {
+            format!("invalid package metadata returned for `{address}` {version}")
+        })?;
 
         if package.os != os || package.arch != arch {
             bail!("Registry returned a package for the wrong platform");
@@ -160,6 +215,16 @@ impl TerraformRegistryClient {
     // 4. INSTALLATION
     // ---------------------------------------------------------
 
+    /// Downloads, SHA-256 verifies, and extracts a Terraform provider binary into `.strata/terraform-providers/<name>/`.
+    #[tracing::instrument(
+        level = "info",
+        skip(self, project_root, tx),
+        fields(
+            provider = %address,
+            requested_version = version.unwrap_or("latest"),
+            platform
+        )
+    )]
     pub async fn install(
         &self,
         address: &ProviderAddress,
@@ -207,18 +272,16 @@ impl TerraformRegistryClient {
             .versions
             .iter()
             .find(|entry| entry.version == selected_version)
+            && !entry.platforms.is_empty()
+            && !entry
+                .platforms
+                .iter()
+                .any(|platform| platform.os == os && platform.arch == arch)
         {
-            if !entry.platforms.is_empty()
-                && !entry
-                    .platforms
-                    .iter()
-                    .any(|platform| platform.os == os && platform.arch == arch)
-            {
-                bail!(
-                    "Provider `{address}` version `{selected_version}` \
-                     does not support `{platform}`"
-                );
-            }
+            bail!(
+                "Provider `{address}` version `{selected_version}` \
+                 does not support `{platform}`"
+            );
         }
 
         // Fetch package information.
@@ -229,40 +292,16 @@ impl TerraformRegistryClient {
         // Download the archive.
         let download_url = match Url::parse(&package.download_url) {
             Ok(url) => url,
-            Err(_) => self.discover(address).await?.join(&package.download_url)?,
+            Err(_) => self
+                .discover(address)
+                .await?
+                .join(&package.download_url)
+                .with_context(|| {
+                    format!("invalid package download URL `{}`", package.download_url)
+                })?,
         };
 
-        let response = self
-            .client
-            .get(download_url)
-            .send()
-            .await?
-            .error_for_status()?;
-
-        let total = response.content_length();
-        let mut stream = response.bytes_stream();
-
-        let mut archive = Vec::new();
-        let mut downloaded = 0u64;
-
-        let _ = tx.send(DownloadProgress::Started { total }).await;
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("Failed to download provider archive")?;
-
-            downloaded += chunk.len() as u64;
-            archive.extend_from_slice(&chunk);
-
-            if tx
-                .send(DownloadProgress::Progress { downloaded })
-                .await
-                .is_err()
-            {
-                // The receiver was dropped; continue downloading.
-            }
-        }
-
-        let _ = tx.send(DownloadProgress::Finished).await;
+        let archive = download_bytes(&self.client, download_url, &tx, "provider archive").await?;
 
         // Verify SHA-256.
         let actual_checksum = format!("{:x}", Sha256::digest(&archive));
@@ -282,22 +321,46 @@ impl TerraformRegistryClient {
             .join("terraform-providers")
             .join(&address.name);
 
-        tokio::fs::create_dir_all(&installation_dir).await?;
+        tokio::fs::create_dir_all(&installation_dir)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to create provider directory `{}`",
+                    installation_dir.display()
+                )
+            })?;
 
         let executable = installation_dir.join("provider");
 
-        tokio::fs::write(&executable, executable_bytes).await?;
+        tokio::fs::write(&executable, executable_bytes)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to write provider executable `{}`",
+                    executable.display()
+                )
+            })?;
 
         // Make the executable runnable on Unix.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
 
-            let mut permissions = tokio::fs::metadata(&executable).await?.permissions();
+            let mut permissions = tokio::fs::metadata(&executable)
+                .await
+                .with_context(|| format!("failed to inspect `{}`", executable.display()))?
+                .permissions();
 
             permissions.set_mode(0o755);
 
-            tokio::fs::set_permissions(&executable, permissions).await?;
+            tokio::fs::set_permissions(&executable, permissions)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to set executable permissions on `{}`",
+                        executable.display()
+                    )
+                })?;
         }
 
         let installation = TerraformProviderInstallation {
@@ -308,26 +371,38 @@ impl TerraformRegistryClient {
         };
 
         // Persist installation metadata.
-        let manifest = toml::to_string(&installation)?;
+        let manifest =
+            toml::to_string(&installation).context("failed to serialize provider manifest")?;
 
-        tokio::fs::write(installation_dir.join("manifest.toml"), manifest).await?;
+        let manifest_path = installation_dir.join("manifest.toml");
+        tokio::fs::write(&manifest_path, manifest)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to write provider manifest `{}`",
+                    manifest_path.display()
+                )
+            })?;
 
+        tracing::info!(
+            provider = %installation.address,
+            version = %installation.version,
+            platform = %installation.platform,
+            "Installed Terraform provider"
+        );
         Ok(installation)
+    }
+}
+
+impl Default for TerraformRegistryClient {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 // -------------------------------------------------------------
 // HELPERS
 // -------------------------------------------------------------
-
-fn ensure_trailing_slash(mut url: Url) -> Url {
-    if !url.path().ends_with('/') {
-        let path = format!("{}/", url.path());
-        url.set_path(&path);
-    }
-
-    url
-}
 
 fn endpoint(base: &Url, segments: &[&str]) -> Result<Url> {
     let mut url = base.clone();
@@ -348,7 +423,8 @@ fn endpoint(base: &Url, segments: &[&str]) -> Result<Url> {
 }
 
 fn extract_executable(archive: &[u8], provider_name: &str) -> Result<Vec<u8>> {
-    let mut archive = ZipArchive::new(Cursor::new(archive))?;
+    let mut archive =
+        ZipArchive::new(Cursor::new(archive)).context("failed to open provider zip archive")?;
 
     let prefix = format!("terraform-provider-{provider_name}");
 

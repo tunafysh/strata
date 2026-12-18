@@ -6,8 +6,10 @@ use serde::{
 };
 use serde_json::{Map, Value};
 
+/// Arbitrary provider-specific JSON fields preserved alongside standardized schema properties.
 pub type SchemaMetadata = Map<String, Value>;
 
+/// Top-level schema exposed by a provider, keyed by resource type name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderSchema {
     #[serde(default)]
@@ -16,6 +18,7 @@ pub struct ProviderSchema {
     pub metadata: SchemaMetadata,
 }
 
+/// Schema for a single resource type, describing its attributes and provider metadata.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceSchema {
     #[serde(default)]
@@ -24,6 +27,7 @@ pub struct ResourceSchema {
     pub metadata: SchemaMetadata,
 }
 
+/// Type constraint for a resource attribute.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttributeType {
@@ -36,6 +40,10 @@ pub enum AttributeType {
     Dynamic,
 }
 
+/// Schema definition for a single resource attribute.
+///
+/// Unknown fields deserialize into `metadata` and are re-emitted during serialization
+/// unless they collide with the standardized attribute keys.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct AttributeSchema {
     #[serde(rename = "type", default = "default_attribute_type")]
@@ -91,6 +99,8 @@ impl Serialize for AttributeSchema {
         if let Some(description) = &self.description {
             map.serialize_entry("description", description)?;
         }
+        // Standardized struct fields take precedence so stale values in `metadata`
+        // cannot emit duplicate JSON object keys.
         for (key, value) in self
             .metadata
             .iter()

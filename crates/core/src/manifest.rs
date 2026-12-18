@@ -1,20 +1,26 @@
 use std::{fs, path::Path, str::FromStr};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use toml::from_str;
 
 use crate::provider::ProviderReference;
 
+/// Host capabilities requested by a WebAssembly provider in `manifest.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capabilities {
+    /// Grants read/write WASI access to `/data` (provider data) and `/project` (project root).
     pub filesystem: bool,
+    /// Grants TCP, UDP, and DNS access through WASI.
     pub network: bool,
+    /// Inherits the host process's environment variables into the provider WASI context.
     pub environment: bool,
+    /// Allows invoking host executables through the `strata:process/process` WIT interface.
     pub process: bool,
 }
 
+/// Three-part provider identity formatted as `registry/author/name`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ProviderAddress {
     pub name: String,
@@ -59,13 +65,17 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    /// Reads and parses a TOML provider manifest from `path`.
     pub fn from_file(path: &Path) -> Result<Manifest> {
-        let file = fs::read_to_string(path)?;
+        let file = fs::read_to_string(path)
+            .with_context(|| format!("failed to read provider manifest `{}`", path.display()))?;
 
-        let manifest: Manifest = from_str(&file)?;
+        let manifest: Manifest = from_str(&file)
+            .with_context(|| format!("failed to parse provider manifest `{}`", path.display()))?;
         Ok(manifest)
     }
 
+    /// Rejects manifests with blank `name`, `version`, or `api_version` fields.
     pub fn validate(&self) -> Result<()> {
         if self.address.name.trim().is_empty() {
             bail!("provider name cannot be empty");
@@ -82,6 +92,7 @@ impl Manifest {
         Ok(())
     }
 
+    /// Builds a [`ProviderReference`] from this manifest's address and version.
     pub fn reference(&self) -> ProviderReference {
         ProviderReference {
             address: self.address.clone(),

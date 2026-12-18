@@ -23,7 +23,7 @@ use tonic::{
     transport::{Channel, Endpoint},
 };
 use tower::service_fn;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     discovery::TerraformProviderInstallation,
@@ -36,13 +36,14 @@ use crate::{
         handshake::{Handshake, MAGIC_COOKIE_KEY, MAGIC_COOKIE_VALUE},
     },
     schema::translate_provider_schema,
-    value::{decode_dynamic, encode_dynamic},
+    value::{decode_dynamic, encode_dynamic, hex_decode, hex_encode},
 };
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const TERRAFORM_STATE_KEY: &str = "terraform";
 
+/// Running Terraform plugin process connected over gRPC (protocol v5 or v6).
 pub struct TerraformProvider {
     installation: TerraformProviderInstallation,
     child: Option<Child>,
@@ -53,7 +54,6 @@ pub struct TerraformProvider {
     raw_resource_schemas: std::collections::HashMap<String, crate::protocol::generated::Schema>,
     metadata: GetMetadataResponse,
     diagnostics: Vec<String>,
-    pending_config: Option<Value>,
 }
 
 struct ChildGuard(Option<Child>);
@@ -89,10 +89,12 @@ impl Drop for ChildGuard {
 }
 
 impl TerraformProvider {
+    /// Launches the provider binary and configures it with an empty JSON object.
     pub async fn launch(installation: TerraformProviderInstallation) -> Result<Self> {
         Self::launch_with_config(installation, Value::Object(Map::new())).await
     }
 
+    /// Launches the provider binary and immediately sends `ConfigureProvider` with `provider_config`.
     pub async fn launch_with_config(
         installation: TerraformProviderInstallation,
         provider_config: Value,
@@ -102,17 +104,12 @@ impl TerraformProvider {
         Ok(provider)
     }
 
-    /// Loads provider metadata and schema, deferring configuration until its first operation.
-    pub async fn launch_with_config_deferred(
-        installation: TerraformProviderInstallation,
-        provider_config: Value,
-    ) -> Result<Self> {
-        let mut provider = Self::launch_unconfigured(installation).await?;
-        provider.pending_config = Some(provider_config);
-        Ok(provider)
-    }
-
-    async fn launch_unconfigured(installation: TerraformProviderInstallation) -> Result<Self> {
+    #[tracing::instrument(
+        level = "debug",
+        skip(installation),
+        fields(provider = %installation.address, version = %installation.version)
+    )]
+    pub async fn launch_unconfigured(installation: TerraformProviderInstallation) -> Result<Self> {
         let mut child = ChildGuard(Some(
             Command::new(&installation.executable)
                 .env(MAGIC_COOKIE_KEY, MAGIC_COOKIE_VALUE)
@@ -170,6 +167,12 @@ impl TerraformProvider {
                 return Err(error).context("Terraform provider returned an invalid handshake");
             }
         };
+        debug!(
+            provider = %installation.address,
+            protocol_version = handshake.protocol_version,
+            transport = %handshake.network,
+            "Completed Terraform plugin handshake"
+        );
 
         let channel = tokio::time::timeout(STARTUP_TIMEOUT, connect(&handshake))
             .await
@@ -252,51 +255,53 @@ impl TerraformProvider {
             raw_resource_schemas,
             metadata,
             diagnostics,
-            pending_config: None,
         })
     }
 
-    fn configure(&mut self, provider_config: &Value) -> Result<()> {
-        let config = encode_dynamic(provider_config)
-            .context("failed to encode Terraform provider configuration")?;
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, provider_config),
+        fields(provider = %self.installation.address, protocol_version = self.protocol_version)
+    )]
+    pub fn configure(&mut self, provider_config: &Value) -> Result<()> {
+        let request = build_configure_request(provider_config)?;
         let configured = unary_rpc_with_timeout::<_, configure_provider::Response>(
             &self.runtime,
             &self.channel,
             self.protocol_version,
             "Configure",
             "ConfigureProvider",
-            configure_provider::Request {
-                terraform_version: "1.0.0".to_owned(),
-                config: Some(config),
-                client_capabilities: Some(ClientCapabilities::default()),
-            },
+            request,
             STARTUP_TIMEOUT,
         )
         .context("Terraform provider ConfigureProvider RPC failed")?;
-        self.diagnostics.extend(check_diagnostics(
-            "ConfigureProvider",
-            &configured.diagnostics,
-        )?);
-        Ok(())
+        self.record_configure_response(&configured)
     }
 
-    async fn configure_async(&mut self, provider_config: &Value) -> Result<()> {
-        let config = encode_dynamic(provider_config)
-            .context("failed to encode Terraform provider configuration")?;
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, provider_config),
+        fields(provider = %self.installation.address, protocol_version = self.protocol_version)
+    )]
+    pub async fn configure_async(&mut self, provider_config: &Value) -> Result<()> {
+        let request = build_configure_request(provider_config)?;
         let configured = unary_rpc_with_timeout_async::<_, configure_provider::Response>(
             &self.channel,
             self.protocol_version,
             "Configure",
             "ConfigureProvider",
-            configure_provider::Request {
-                terraform_version: "1.0.0".to_owned(),
-                config: Some(config),
-                client_capabilities: Some(ClientCapabilities::default()),
-            },
+            request,
             STARTUP_TIMEOUT,
         )
         .await
         .context("Terraform provider ConfigureProvider RPC failed")?;
+        self.record_configure_response(&configured)
+    }
+
+    fn record_configure_response(
+        &mut self,
+        configured: &configure_provider::Response,
+    ) -> Result<()> {
         self.diagnostics.extend(check_diagnostics(
             "ConfigureProvider",
             &configured.diagnostics,
@@ -304,39 +309,37 @@ impl TerraformProvider {
         Ok(())
     }
 
-    fn configure_if_needed(&mut self) -> Result<()> {
-        let Some(config) = self.pending_config.take() else {
-            return Ok(());
-        };
-        if let Err(error) = self.configure(&config) {
-            self.pending_config = Some(config);
-            return Err(error);
-        }
-        Ok(())
-    }
-
+    /// Returns the installation metadata for this running provider.
     pub fn installation(&self) -> &TerraformProviderInstallation {
         &self.installation
     }
 
+    /// Returns the translated Strata [`ProviderSchema`] fetched at startup.
     pub fn schema(&self) -> &ProviderSchema {
         &self.schema
     }
 
+    /// Returns the Terraform `GetMetadata` response (empty defaults when v5 providers omit it).
     pub fn metadata(&self) -> &GetMetadataResponse {
         &self.metadata
     }
 
+    /// Drains and returns accumulated warning diagnostic messages from prior RPCs.
     pub fn take_diagnostics(&mut self) -> Vec<String> {
         std::mem::take(&mut self.diagnostics)
     }
 
+    /// Plans and applies a `Create`, `Update`, or `Delete` resource change over gRPC.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, input),
+        fields(provider = %self.installation.address, ?operation)
+    )]
     pub fn execute(
         &mut self,
         operation: ResourceOperation,
         input: OperationInput,
     ) -> Result<OperationOutput> {
-        self.configure_if_needed()?;
         match (operation, input) {
             (ResourceOperation::Create, OperationInput::Create { definition }) => {
                 let state = self
@@ -376,12 +379,21 @@ impl TerraformProvider {
         }
     }
 
+    /// Invokes `PlanResourceChange` to check whether transitioning `current` to `desired` forces replacement.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, current, desired),
+        fields(
+            provider = %self.installation.address,
+            resource_id = %desired.address.0,
+            resource_type = %desired.resource_type.0
+        )
+    )]
     pub fn requires_replacement(
         &mut self,
         current: &ResourceState,
         desired: &ResourceDefinition,
     ) -> Result<bool> {
-        self.configure_if_needed()?;
         let (planned, _, _) = self.plan_change(Some(current), desired, false)?;
         if planned.deferred.is_some() {
             bail!("Terraform provider deferred PlanResourceChange, which Strata cannot handle");
@@ -389,8 +401,17 @@ impl TerraformProvider {
         Ok(!planned.requires_replace.is_empty())
     }
 
+    /// Refreshes live state for `current` via `ReadResource`, upgrading prior schema versions if needed.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, current),
+        fields(
+            provider = %self.installation.address,
+            resource_id = %current.address.0,
+            resource_type = %current.resource_type.0
+        )
+    )]
     pub fn read_resource(&mut self, current: &ResourceState) -> Result<Option<ResourceState>> {
-        self.configure_if_needed()?;
         let type_name = current.resource_type.0.as_str();
         let schema_version = self.schema_version(type_name)?;
         let private = terraform_private(&current.provider_metadata)?;
@@ -432,6 +453,16 @@ impl TerraformProvider {
         Ok(Some(state))
     }
 
+    /// Imports an existing resource by provider-specific `id` via `ImportResourceState`.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, id),
+        fields(
+            provider = %self.installation.address,
+            resource_type = type_name,
+            resource_id = address
+        )
+    )]
     pub fn import_resource_state(
         &mut self,
         type_name: &str,
@@ -495,10 +526,17 @@ impl TerraformProvider {
             .collect()
     }
 
+    /// Sends `StopProvider` and waits for the plugin child process to exit, force-killing on timeout.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self),
+        fields(provider = %self.installation.address)
+    )]
     pub async fn shutdown(&mut self) -> Result<()> {
         let Some(mut child) = self.child.take() else {
             return Ok(());
         };
+        info!(provider = %self.installation.address, "Stopping Terraform provider");
         let response = tokio::time::timeout(
             SHUTDOWN_TIMEOUT,
             unary_rpc_async::<_, crate::protocol::generated::stop_provider::Response>(
@@ -714,6 +752,16 @@ impl TerraformProvider {
     }
 }
 
+fn build_configure_request(provider_config: &Value) -> Result<configure_provider::Request> {
+    let config = encode_dynamic(provider_config)
+        .context("failed to encode Terraform provider configuration")?;
+    Ok(configure_provider::Request {
+        terraform_version: "1.0.0".to_owned(),
+        config: Some(config),
+        client_capabilities: Some(ClientCapabilities::default()),
+    })
+}
+
 async fn connect(handshake: &Handshake) -> Result<Channel> {
     match handshake.network.as_str() {
         "tcp" => {
@@ -848,6 +896,11 @@ where
         .context("invalid Terraform provider RPC path")?;
     let channel = channel.clone();
 
+    tracing::trace!(
+        protocol_version,
+        method,
+        "Sending Terraform provider gRPC request"
+    );
     let mut client = Grpc::new(channel);
     client
         .ready()
@@ -1114,43 +1167,7 @@ fn terraform_private(metadata: &std::collections::BTreeMap<String, Value>) -> Re
         .get("private")
         .and_then(Value::as_str)
         .context("stored Terraform provider metadata has invalid private state")?;
-    hex_decode(encoded)
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        encoded.push(HEX[(byte >> 4) as usize] as char);
-        encoded.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    encoded
-}
-
-fn hex_decode(encoded: &str) -> Result<Vec<u8>> {
-    if !encoded.len().is_multiple_of(2) {
-        bail!("invalid hexadecimal Terraform private state");
-    }
-    encoded
-        .as_bytes()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| {
-            let high = decode_nibble(pair[0])?;
-            let low = decode_nibble(pair[1])?;
-            Ok((high << 4) | low)
-        })
-        .collect()
-}
-
-fn decode_nibble(value: u8) -> Result<u8> {
-    match value {
-        b'0'..=b'9' => Ok(value - b'0'),
-        b'a'..=b'f' => Ok(value - b'a' + 10),
-        b'A'..=b'F' => Ok(value - b'A' + 10),
-        _ => bail!("invalid hexadecimal Terraform private state"),
-    }
+    hex_decode(encoded).context("invalid hexadecimal Terraform private state")
 }
 
 async fn terminate_child(child: &mut Child) {
@@ -1323,7 +1340,7 @@ mod tests {
     }
 
     #[test]
-    fn protocol_v5_uses_legacy_rpc_names_and_defers_provider_configuration() {
+    fn protocol_v5_uses_legacy_rpc_names_and_accepts_explicit_configuration() {
         let directory = tempfile::tempdir().unwrap();
         let address = TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -1360,17 +1377,11 @@ mod tests {
             executable,
         };
 
-        let mut provider = block_on(TerraformProvider::launch_with_config_deferred(
-            installation,
-            Value::Object(Map::new()),
-        ))
-        .unwrap();
+        let mut provider = block_on(TerraformProvider::launch_unconfigured(installation)).unwrap();
         assert!(provider.schema().resource_schemas.contains_key("test_item"));
         assert!(provider.metadata().resources.is_empty());
-        assert!(provider.pending_config.is_some());
 
-        provider.configure_if_needed().unwrap();
-        assert!(provider.pending_config.is_none());
+        block_on(provider.configure_async(&Value::Object(Map::new()))).unwrap();
 
         block_on(provider.shutdown()).unwrap();
         let _ = shutdown_tx.send(());

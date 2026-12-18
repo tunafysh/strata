@@ -1,9 +1,15 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
+    time::Duration,
 };
+
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 
 use anyhow::{Context, Result, anyhow};
 use lsp_server::{Connection, Message, Notification, Response};
@@ -25,12 +31,235 @@ struct OpenDocument {
     text: String,
 }
 
+#[derive(Debug)]
+struct ValidationJob {
+    generation: u64,
+    documents: HashMap<Url, OpenDocument>,
+}
+
+struct ValidationWorker {
+    sender: Sender<ValidationJob>,
+    generation: Arc<AtomicU64>,
+    handle: Option<thread::JoinHandle<()>>,
+    pending_receiver: Receiver<ValidationJob>,
+}
+
+impl ValidationWorker {
+    fn new(
+        root: PathBuf,
+        sender: Sender<Message>,
+        published: Arc<Mutex<HashSet<Url>>>,
+        closed: Arc<Mutex<HashSet<Url>>>,
+    ) -> Self {
+        let (job_sender, receiver) = crossbeam_channel::bounded::<ValidationJob>(1);
+        let pending_receiver = receiver.clone();
+        let generation = Arc::new(AtomicU64::new(0));
+
+        let worker_generation = Arc::clone(&generation);
+
+        let handle = thread::spawn(move || {
+            while let Ok(mut job) = receiver.recv() {
+                // Debounce and retain only the newest pending snapshot.
+                loop {
+                    match receiver.recv_timeout(Duration::from_millis(150)) {
+                        Ok(newer) => job = newer,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => break,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                            return;
+                        }
+                    }
+                }
+
+                if worker_generation.load(Ordering::Acquire) != job.generation {
+                    continue;
+                }
+
+                let sources = job
+                    .documents
+                    .iter()
+                    .filter_map(|(uri, document)| {
+                        uri.to_file_path()
+                            .ok()
+                            .and_then(|path| path.strip_prefix(&root).ok().map(Path::to_path_buf))
+                            .map(|path| (path, document.text.clone()))
+                    })
+                    .collect::<Vec<_>>();
+
+                let result = (|| -> Result<Vec<ValidationDiagnostic>> {
+                    let mut engine = Engine::from_project_root(&root)?;
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+
+                    Ok(runtime.block_on(engine.analyze_configuration(&sources)))
+                })();
+
+                let diagnostics = result.unwrap_or_else(|error| {
+                    tracing::error!(
+                        error = %error,
+                        "Strata configuration analysis failed"
+                    );
+
+                    vec![ValidationDiagnostic {
+                        file: PathBuf::from("main.strata"),
+                        range: Default::default(),
+                        severity: DiagnosticSeverity::Error,
+                        message: format!("configuration analysis failed: {error:#}"),
+                    }]
+                });
+
+                // Never publish results from an outdated document snapshot.
+                if worker_generation.load(Ordering::Acquire) != job.generation {
+                    tracing::trace!(
+                        generation = job.generation,
+                        "Discarding stale LSP validation results"
+                    );
+                    continue;
+                }
+
+                let mut grouped = HashMap::<Url, Vec<Diagnostic>>::new();
+
+                for diagnostic in diagnostics {
+                    let path = if diagnostic.file.is_absolute() {
+                        diagnostic.file.clone()
+                    } else {
+                        root.join(&diagnostic.file)
+                    };
+
+                    if let Ok(uri) = Url::from_file_path(path) {
+                        grouped
+                            .entry(uri)
+                            .or_default()
+                            .push(to_lsp_diagnostic(diagnostic));
+                    }
+                }
+
+                let active = grouped.keys().cloned().collect::<HashSet<_>>();
+                let mut published_guard = lock_unpoisoned(&published);
+
+                // Check again immediately before publishing.
+                if worker_generation.load(Ordering::Acquire) != job.generation {
+                    continue;
+                }
+
+                let clear = take_cleared_diagnostics(&mut published_guard, &active);
+
+                for uri in clear {
+                    if let Err(error) = send_diagnostics(&sender, &uri, Vec::new()) {
+                        tracing::error!(
+                            %uri,
+                            %error,
+                            "Failed to clear LSP diagnostics"
+                        );
+                        break;
+                    }
+                }
+
+                for (uri, diagnostics) in grouped {
+                    if worker_generation.load(Ordering::Acquire) != job.generation {
+                        break;
+                    }
+
+                    let entry_is_closed = lock_unpoisoned(&closed).contains(&uri);
+
+                    if job.documents.contains_key(&uri) || !entry_is_closed {
+                        let version = job.documents.get(&uri).map(|document| document.version);
+
+                        if let Err(error) =
+                            send_diagnostics_with_version(&sender, &uri, version, diagnostics)
+                        {
+                            tracing::error!(
+                                %uri,
+                                %error,
+                                "Failed to publish LSP diagnostics"
+                            );
+                            break;
+                        }
+
+                        published_guard.insert(uri);
+                    }
+                }
+            }
+
+            tracing::debug!("LSP validation worker stopped");
+        });
+
+        // A second receiver lets the event loop replace an outdated
+        // pending job without blocking on a busy validation worker.
+        Self {
+            sender: job_sender,
+            pending_receiver,
+            generation,
+            handle: Some(handle),
+        }
+    }
+
+    fn schedule(&self, documents: &Arc<Mutex<HashMap<Url, OpenDocument>>>) {
+        let snapshot = lock_unpoisoned(documents).clone();
+
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+
+        let mut job = ValidationJob {
+            generation,
+            documents: snapshot,
+        };
+
+        loop {
+            match self.sender.try_send(job) {
+                Ok(()) => break,
+
+                Err(TrySendError::Full(returned)) => {
+                    job = returned;
+
+                    match self.pending_receiver.try_recv() {
+                        Ok(_) => continue,
+                        Err(crossbeam_channel::TryRecvError::Empty) => {
+                            thread::yield_now();
+                        }
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            break;
+                        }
+                    }
+                }
+
+                Err(TrySendError::Disconnected(_)) => {
+                    tracing::warn!("LSP validation worker disconnected");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn shutdown(self) -> Result<()> {
+        let Self {
+            sender,
+            pending_receiver,
+            handle,
+            ..
+        } = self;
+
+        drop(sender);
+        drop(pending_receiver);
+
+        if let Some(handle) = handle {
+            handle
+                .join()
+                .map_err(|_| anyhow!("LSP validation worker panicked"))?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Runs the Strata Language Server over stdio for the workspace at `root`, publishing Starlark and schema diagnostics.
 pub fn run(root: PathBuf) -> Result<()> {
     let root = std::fs::canonicalize(&root)
         .with_context(|| format!("failed to resolve LSP project root `{}`", root.display()))?;
+    tracing::info!(project_root = %root.display(), "Starting Strata LSP server");
     let (connection, io_threads) = Connection::stdio();
     run_connection(connection, root)?;
     io_threads.join()?;
+    tracing::info!("Strata LSP server stopped");
     Ok(())
 }
 
@@ -54,9 +283,16 @@ fn run_connection(connection: Connection, root: PathBuf) -> Result<()> {
     let params: InitializeParams = serde_json::from_value(initialization)?;
     let root = workspace_root(params, root);
     let documents = Arc::new(Mutex::new(HashMap::<Url, OpenDocument>::new()));
-    let latest_versions = Arc::new(Mutex::new(HashMap::<Url, i32>::new()));
     let published = Arc::new(Mutex::new(HashSet::<Url>::new()));
     let closed = Arc::new(Mutex::new(HashSet::<Url>::new()));
+
+    let worker = ValidationWorker::new(
+        root.clone(),
+        connection.sender.clone(),
+        Arc::clone(&published),
+        Arc::clone(&closed),
+    );
+
     for message in &connection.receiver {
         match message {
             Message::Request(request) if request.method == "shutdown" => {
@@ -87,24 +323,16 @@ fn run_connection(connection: Connection, root: PathBuf) -> Result<()> {
                     serde_json::from_value(notification.params)?;
                 let uri = params.text_document.uri;
                 let version = params.text_document.version;
-                documents.lock().unwrap().insert(
+                tracing::debug!(%uri, version, "LSP document opened");
+                lock_unpoisoned(&documents).insert(
                     uri.clone(),
                     OpenDocument {
                         version,
                         text: params.text_document.text,
                     },
                 );
-                closed.lock().unwrap().remove(&uri);
-                latest_versions.lock().unwrap().insert(uri, version);
-                schedule_validation(
-                    &connection.sender,
-                    &root,
-                    &documents,
-                    &latest_versions,
-                    &published,
-                    &closed,
-                    version,
-                );
+                lock_unpoisoned(&closed).remove(&uri);
+                worker.schedule(&documents);
             }
             Message::Notification(notification)
                 if notification.method == DidChangeTextDocument::METHOD =>
@@ -113,7 +341,8 @@ fn run_connection(connection: Connection, root: PathBuf) -> Result<()> {
                     serde_json::from_value(notification.params)?;
                 let uri = params.text_document.uri;
                 let version = params.text_document.version;
-                let mut documents_guard = documents.lock().unwrap();
+                tracing::trace!(%uri, version, "LSP document changed");
+                let mut documents_guard = lock_unpoisoned(&documents);
                 if let Some(document) = documents_guard.get_mut(&uri)
                     && version >= document.version
                 {
@@ -121,41 +350,23 @@ fn run_connection(connection: Connection, root: PathBuf) -> Result<()> {
                     if apply_content_changes(&mut text, &params.content_changes).is_ok() {
                         document.text = text;
                         document.version = version;
-                        latest_versions.lock().unwrap().insert(uri, version);
                     }
                 }
                 drop(documents_guard);
-                schedule_validation(
-                    &connection.sender,
-                    &root,
-                    &documents,
-                    &latest_versions,
-                    &published,
-                    &closed,
-                    version,
-                );
+                worker.schedule(&documents);
             }
             Message::Notification(notification)
                 if notification.method == DidSaveTextDocument::METHOD =>
             {
                 let params: lsp_types::DidSaveTextDocumentParams =
                     serde_json::from_value(notification.params)?;
-                if let Some(text) = params.text {
-                    if let Some(document) =
-                        documents.lock().unwrap().get_mut(&params.text_document.uri)
-                    {
-                        document.text = text;
-                    }
+                if let Some(text) = params.text
+                    && let Some(document) =
+                        lock_unpoisoned(&documents).get_mut(&params.text_document.uri)
+                {
+                    document.text = text;
                 }
-                schedule_validation(
-                    &connection.sender,
-                    &root,
-                    &documents,
-                    &latest_versions,
-                    &published,
-                    &closed,
-                    0,
-                );
+                worker.schedule(&documents);
             }
             Message::Notification(notification)
                 if notification.method == DidCloseTextDocument::METHOD =>
@@ -163,25 +374,20 @@ fn run_connection(connection: Connection, root: PathBuf) -> Result<()> {
                 let params: lsp_types::DidCloseTextDocumentParams =
                     serde_json::from_value(notification.params)?;
                 let uri = params.text_document.uri;
-                documents.lock().unwrap().remove(&uri);
-                closed.lock().unwrap().insert(uri.clone());
-                latest_versions.lock().unwrap().remove(&uri);
+
+                tracing::debug!(%uri, "LSP document closed");
+
+                lock_unpoisoned(&documents).remove(&uri);
+                lock_unpoisoned(&closed).insert(uri.clone());
                 publish_empty(&connection.sender, &uri, &published)?;
-                schedule_validation(
-                    &connection.sender,
-                    &root,
-                    &documents,
-                    &latest_versions,
-                    &published,
-                    &closed,
-                    0,
-                );
+                worker.schedule(&documents);
             }
             Message::Notification(_) => {}
             Message::Response(_) => {}
         }
     }
 
+    worker.shutdown()?;
     Ok(())
 }
 
@@ -195,89 +401,10 @@ fn workspace_root(params: InitializeParams, fallback: PathBuf) -> PathBuf {
         .unwrap_or(fallback)
 }
 
-fn schedule_validation(
-    sender: &crossbeam_channel::Sender<Message>,
-    root: &Path,
-    documents: &Arc<Mutex<HashMap<Url, OpenDocument>>>,
-    latest_versions: &Arc<Mutex<HashMap<Url, i32>>>,
-    published: &Arc<Mutex<HashSet<Url>>>,
-    closed: &Arc<Mutex<HashSet<Url>>>,
-    _version: i32,
-) {
-    let root = root.to_path_buf();
-    let opened = documents.lock().unwrap().clone();
-    let expected_versions = opened
-        .iter()
-        .map(|(uri, document)| (uri.clone(), document.version))
-        .collect::<HashMap<_, _>>();
-    let latest_versions = Arc::clone(latest_versions);
-    let published = Arc::clone(published);
-    let closed = Arc::clone(closed);
-    let sender = sender.clone();
-    thread::spawn(move || {
-        let sources = opened
-            .iter()
-            .filter_map(|(uri, document)| {
-                uri.to_file_path()
-                    .ok()
-                    .and_then(|path| path.strip_prefix(&root).ok().map(Path::to_path_buf))
-                    .map(|path| (path, document.text.clone()))
-            })
-            .collect::<Vec<_>>();
-        let result = (|| -> Result<Vec<ValidationDiagnostic>> {
-            let mut engine = Engine::from_project_root(&root)?;
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            Ok(runtime.block_on(engine.analyze_configuration(&sources)))
-        })();
-        let diagnostics = result.unwrap_or_else(|error| {
-            vec![ValidationDiagnostic {
-                file: PathBuf::from("main.strata"),
-                range: Default::default(),
-                severity: DiagnosticSeverity::Error,
-                message: format!("configuration analysis failed: {error:#}"),
-            }]
-        });
-
-        if *latest_versions.lock().unwrap() != expected_versions {
-            return;
-        }
-
-        let mut grouped = HashMap::<Url, Vec<Diagnostic>>::new();
-        for diagnostic in diagnostics {
-            let path = if diagnostic.file.is_absolute() {
-                diagnostic.file.clone()
-            } else {
-                root.join(&diagnostic.file)
-            };
-            if let Ok(uri) = Url::from_file_path(path) {
-                grouped
-                    .entry(uri)
-                    .or_default()
-                    .push(to_lsp_diagnostic(diagnostic));
-            }
-        }
-
-        let active = grouped.keys().cloned().collect::<HashSet<_>>();
-        let mut published_guard = published.lock().unwrap();
-        let clear = take_cleared_diagnostics(&mut published_guard, &active);
-        for uri in clear {
-            if send_diagnostics(&sender, &uri, Vec::new()).is_err() {
-                return;
-            }
-        }
-        for (uri, diagnostics) in grouped {
-            let entry_is_closed = closed.lock().unwrap().contains(&uri);
-            if expected_versions.contains_key(&uri) || !entry_is_closed {
-                let version = expected_versions.get(&uri).copied();
-                if send_diagnostics_with_version(&sender, &uri, version, diagnostics).is_err() {
-                    return;
-                }
-                published_guard.insert(uri);
-            }
-        }
-    });
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn take_cleared_diagnostics(
@@ -298,12 +425,12 @@ fn to_lsp_diagnostic(diagnostic: ValidationDiagnostic) -> Diagnostic {
     Diagnostic {
         range: Range::new(
             Position::new(
-                diagnostic.range.start.line as u32,
-                diagnostic.range.start.column as u32,
+                u32::try_from(diagnostic.range.start.line).unwrap_or(u32::MAX),
+                u32::try_from(diagnostic.range.start.column).unwrap_or(u32::MAX),
             ),
             Position::new(
-                diagnostic.range.end.line as u32,
-                diagnostic.range.end.column as u32,
+                u32::try_from(diagnostic.range.end.line).unwrap_or(u32::MAX),
+                u32::try_from(diagnostic.range.end.column).unwrap_or(u32::MAX),
             ),
         ),
         severity: Some(match diagnostic.severity {
@@ -323,7 +450,7 @@ fn publish_empty(
     published: &Arc<Mutex<HashSet<Url>>>,
 ) -> Result<()> {
     send_diagnostics(sender, uri, Vec::new())?;
-    published.lock().unwrap().remove(uri);
+    lock_unpoisoned(published).remove(uri);
     Ok(())
 }
 

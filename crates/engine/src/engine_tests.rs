@@ -1,3 +1,8 @@
+use crate::providers::{
+    InstalledProvider, detect_providers, preferred_provider_name,
+    provider_schemas_for_configuration,
+};
+
 use super::*;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,7 +68,7 @@ impl ProviderOperations for MockProvider {
         let selected_failure = self.fail_on.as_deref() == Some(address.as_str())
             && self
                 .fail_operation
-                .map_or(true, |failed_operation| failed_operation == operation);
+                .is_none_or(|failed_operation| failed_operation == operation);
         let create_value_failure = matches!(
             &input,
             OperationInput::Create { definition }
@@ -123,6 +128,13 @@ impl ProviderOperations for MockProvider {
             }
             _ => bail!("unexpected mock operation input"),
         }
+    }
+
+    fn configure<'a>(
+        &'a mut self,
+        _config: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn requires_replacement(
@@ -1014,4 +1026,22 @@ resource("thing", "second", {"value": "second"})
             "created"
         )]
     );
+}
+
+#[test]
+fn init_creates_project_files_under_configured_project_root() {
+    let project = TestProject::new();
+    let engine = Engine::from_project_root(&project.0).unwrap();
+
+    engine.init().unwrap();
+
+    assert!(project.0.join(".strata/providers").is_dir());
+    assert!(project.0.join(".strata/terraform-providers").is_dir());
+    assert!(project.0.join(".strata/state.json").is_file());
+    assert!(project.0.join(".strata/config.toml").is_file());
+    assert!(project.0.join("main.strata").is_file());
+    assert!(matches!(
+        engine.init(),
+        Err(EngineError::AlreadyInitialized)
+    ));
 }

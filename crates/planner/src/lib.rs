@@ -9,6 +9,7 @@ use strata_core::resource::{
 };
 use strum::{Display, EnumString};
 
+/// Action planned for a single managed resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display, EnumString)]
 pub enum PlannerOperations {
     #[strum(serialize = "+")]
@@ -23,11 +24,13 @@ pub enum PlannerOperations {
     NoOp,
 }
 
+/// Ordered list of resource-level changes computed between desired config and current state.
 #[derive(Debug, Default, PartialEq)]
 pub struct Plan {
     pub changes: Vec<PlannedResourceChange>,
 }
 
+/// Planned operation and per-attribute diffs for one resource.
 #[derive(Debug, PartialEq)]
 pub struct PlannedResourceChange {
     pub resource_id: ResourceId,
@@ -36,6 +39,7 @@ pub struct PlannedResourceChange {
     pub attribute_changes: Vec<AttributeChange>,
 }
 
+/// Diff for a single resource attribute, redacting values in `Debug` when `sensitive` is true.
 #[derive(PartialEq)]
 pub struct AttributeChange {
     pub name: String,
@@ -71,10 +75,14 @@ impl fmt::Debug for AttributeChange {
     }
 }
 
+/// Stateless diff engine comparing desired [`ResourceDefinition`]s against current [`ResourceState`]s.
 #[derive(Debug, Default)]
 pub struct Planner;
 
 impl Planner {
+    /// Computes create, update, no-op, and delete changes matched by resource address.
+    ///
+    /// Detecting whether an update requires replacement is left to the engine/provider layer.
     #[tracing::instrument(
         level = "debug",
         skip(self, desired, current),

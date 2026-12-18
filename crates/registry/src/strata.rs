@@ -8,6 +8,9 @@ use sha2::{Digest, Sha256};
 use strata_core::DownloadProgress;
 use url::Url;
 
+use crate::{download_bytes, ensure_trailing_slash};
+
+/// Metadata from a Strata registry's `provider.json` listing available versions.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProviderMetadata {
     pub name: String,
@@ -15,6 +18,7 @@ pub struct ProviderMetadata {
     pub versions: BTreeMap<String, ProviderVersion>,
 }
 
+/// Download paths and expected SHA-256 checksum for one Strata provider version.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProviderVersion {
     pub binary: String,
@@ -22,99 +26,84 @@ pub struct ProviderVersion {
     pub checksum: String,
 }
 
+/// Entry in a Strata registry index (`registry.json`) pointing to a provider directory.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RegistryProvider {
     pub description: String,
     pub path: String,
 }
 
+/// Decoded `registry.json` index from a decentralized Strata provider registry.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StrataRegistry {
     pub api_version: u16,
     pub providers: BTreeMap<String, RegistryProvider>,
 }
 
+/// Verified WASM binary and TOML manifest downloaded from a Strata registry.
 pub struct DownloadedProvider {
     pub version: String,
     pub binary: Vec<u8>,
     pub manifest: String,
 }
 
+/// HTTP client for fetching and verifying WASM providers from a Strata registry.
 pub struct StrataRegistryClient {
     client: Client,
     base_url: Url,
 }
 
 impl StrataRegistryClient {
+    /// Creates a client rooted at `base_url`, ensuring a trailing `/` so relative `join()` paths resolve under it.
     pub fn new(base_url: &str) -> Result<Self> {
-        let mut base_url = Url::parse(base_url)?;
-
-        if !base_url.path().ends_with('/') {
-            let path = format!("{}/", base_url.path());
-            base_url.set_path(&path);
-        }
+        let base_url = Url::parse(base_url)
+            .with_context(|| format!("invalid Strata registry URL `{base_url}`"))?;
 
         Ok(Self {
             client: Client::new(),
-            base_url,
+            base_url: ensure_trailing_slash(base_url),
         })
     }
 
     async fn get_text(&self, url: Url) -> Result<String> {
-        Ok(self
-            .client
-            .get(url)
+        self.client
+            .get(url.clone())
             .send()
-            .await?
-            .error_for_status()?
+            .await
+            .with_context(|| format!("failed to fetch `{url}`"))?
+            .error_for_status()
+            .with_context(|| format!("registry returned an error for `{url}`"))?
             .text()
-            .await?)
+            .await
+            .with_context(|| format!("failed to read response body from `{url}`"))
     }
 
-    async fn get_bytes(
-        &self,
-        url: Url,
-        tx: tokio::sync::mpsc::Sender<DownloadProgress>,
-    ) -> Result<Vec<u8>> {
-        let response = self.client.get(url).send().await?.error_for_status()?;
-
-        let total = response.content_length();
-
-        let _ = tx.send(DownloadProgress::Started { total }).await;
-
-        let mut stream = response.bytes_stream();
-        let mut binary = Vec::new();
-        let mut downloaded = 0u64;
-
-        use futures_util::StreamExt;
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.context("failed to download provider binary")?;
-
-            downloaded += chunk.len() as u64;
-            binary.extend_from_slice(&chunk);
-
-            let _ = tx.send(DownloadProgress::Progress { downloaded }).await;
-        }
-
-        let _ = tx.send(DownloadProgress::Finished).await;
-
-        Ok(binary)
-    }
-
+    /// Fetches and validates `registry.json` (requires `api_version == 1`).
+    #[tracing::instrument(level = "debug", skip(self))]
     pub async fn fetch_registry(&self) -> Result<StrataRegistry> {
-        let url = self.base_url.join("registry.json")?;
-        let content = self.get_text(url).await?;
+        let url = self
+            .base_url
+            .join("registry.json")
+            .context("failed to construct registry index URL")?;
+        tracing::debug!(registry_url = %url, "Fetching Strata registry index");
+        let content = self.get_text(url.clone()).await?;
 
-        let registry: StrataRegistry = from_str(&content)?;
+        let registry: StrataRegistry = from_str(&content)
+            .with_context(|| format!("failed to parse registry index from `{url}`"))?;
 
         if registry.api_version != 1 {
             bail!("Unsupported registry API version: {}", registry.api_version);
         }
 
+        tracing::debug!(
+            providers = registry.providers.len(),
+            "Fetched Strata registry index"
+        );
         Ok(registry)
     }
 
+    /// Fetches `provider.json` for `address` (`namespace/name`) and verifies it matches `address`.
+    #[tracing::instrument(level = "debug", skip(self, registry), fields(provider = address))]
     pub async fn fetch_provider(
         &self,
         registry: &StrataRegistry,
@@ -125,11 +114,17 @@ impl StrataRegistryClient {
             .get(address)
             .ok_or_else(|| anyhow!("Provider `{address}` not found in registry"))?;
 
-        let provider_url = self.base_url.join(&entry.path)?;
-        let metadata_url = provider_url.join("provider.json")?;
+        let provider_url = self
+            .base_url
+            .join(&entry.path)
+            .with_context(|| format!("invalid provider path `{}` in registry", entry.path))?;
+        let metadata_url = provider_url
+            .join("provider.json")
+            .context("failed to construct provider metadata URL")?;
 
-        let content = self.get_text(metadata_url).await?;
-        let metadata: ProviderMetadata = from_str(&content)?;
+        let content = self.get_text(metadata_url.clone()).await?;
+        let metadata: ProviderMetadata = from_str(&content)
+            .with_context(|| format!("failed to parse provider metadata from `{metadata_url}`"))?;
 
         let (namespace, name) = address
             .split_once('/')
@@ -142,6 +137,15 @@ impl StrataRegistryClient {
         Ok(metadata)
     }
 
+    /// Downloads the requested (or highest semver) provider binary, verifies its SHA-256 checksum, and fetches its manifest.
+    #[tracing::instrument(
+        level = "info",
+        skip(self, provider, provider_path, tx),
+        fields(
+            provider = %format!("{}/{}", provider.namespace, provider.name),
+            requested_version = version.unwrap_or("latest")
+        )
+    )]
     pub async fn download_provider(
         &self,
         provider: &ProviderMetadata,
@@ -176,12 +180,19 @@ impl StrataRegistryClient {
             .get(&selected_version)
             .context("Selected provider version not found")?;
 
-        let provider_url = self.base_url.join(provider_path)?;
+        let provider_url = self
+            .base_url
+            .join(provider_path)
+            .with_context(|| format!("invalid provider path `{provider_path}`"))?;
 
-        let binary_url = provider_url.join(&version_info.binary)?;
-        let manifest_url = provider_url.join(&version_info.manifest)?;
+        let binary_url = provider_url
+            .join(&version_info.binary)
+            .with_context(|| format!("invalid provider binary path `{}`", version_info.binary))?;
+        let manifest_url = provider_url.join(&version_info.manifest).with_context(|| {
+            format!("invalid provider manifest path `{}`", version_info.manifest)
+        })?;
 
-        let binary = self.get_bytes(binary_url, tx).await?;
+        let binary = download_bytes(&self.client, binary_url, &tx, "provider binary").await?;
 
         let expected_checksum = version_info
             .checksum
@@ -200,6 +211,12 @@ impl StrataRegistryClient {
         }
 
         let manifest = self.get_text(manifest_url).await?;
+        tracing::info!(
+            provider = %format!("{}/{}", provider.namespace, provider.name),
+            version = %selected_version,
+            bytes = binary.len(),
+            "Downloaded and verified Strata provider"
+        );
 
         Ok(DownloadedProvider {
             version: selected_version,
@@ -210,6 +227,7 @@ impl StrataRegistryClient {
 }
 
 impl StrataRegistry {
+    /// Convenience helper that constructs a [`StrataRegistryClient`] and fetches `registry.json`.
     pub async fn new(url: &str) -> Result<Self> {
         let client = StrataRegistryClient::new(url)?;
         client.fetch_registry().await

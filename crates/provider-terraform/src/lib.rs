@@ -2,9 +2,8 @@
 //!
 //! The engine discovers providers from `.terraform/providers` and
 //! `.strata/terraform-providers`. Additional roots can be supplied through
-//! `STRATA_TERRAFORM_PROVIDER_DIRS`. Provider configuration can be supplied as
-//! a JSON object keyed by source address or provider name in
-//! `STRATA_TERRAFORM_PROVIDER_CONFIGS`.
+//! `STRATA_TERRAFORM_PROVIDER_DIRS`. The engine configures providers from
+//! Strata `provider()` declarations.
 //!
 //! Terraform providers run as native child processes with the current user's
 //! permissions and inherited environment; unlike WASM providers, they are not
@@ -25,6 +24,7 @@ use instance::TerraformProvider;
 pub use discovery::TerraformProviderInstallation as ProviderInstallation;
 pub use instance::TerraformProvider as ProviderInstance;
 
+/// Manages discovery, lifecycle, and shutdown of native Terraform provider plugins.
 pub struct TerraformAdapter {
     root: PathBuf,
     installations: Vec<TerraformProviderInstallation>,
@@ -32,10 +32,12 @@ pub struct TerraformAdapter {
 }
 
 impl TerraformAdapter {
+    /// Creates an adapter discovering providers under `.terraform/providers`.
     pub fn new() -> Self {
         Self::with_root(PathBuf::from(".terraform/providers"))
     }
 
+    /// Creates an adapter discovering providers under `root`.
     pub fn with_root(root: PathBuf) -> Self {
         Self {
             root,
@@ -44,6 +46,7 @@ impl TerraformAdapter {
         }
     }
 
+    /// Scans `root` for Terraform provider binaries and updates the discovered list.
     pub fn discover(&mut self) -> Result<&[TerraformProviderInstallation]> {
         self.installations = discover_providers(&self.root).with_context(|| {
             format!(
@@ -54,10 +57,12 @@ impl TerraformAdapter {
         Ok(&self.installations)
     }
 
+    /// Returns the installations found by the most recent [`TerraformAdapter::discover`] call.
     pub fn installations(&self) -> &[TerraformProviderInstallation] {
         &self.installations
     }
 
+    /// Launches the single discovered provider matching `provider` (by short name or full address).
     pub async fn launch_provider(&mut self, provider: &str) -> Result<()> {
         if self.running.contains_key(provider) {
             return Ok(());
@@ -78,7 +83,7 @@ impl TerraformAdapter {
                 "Terraform provider selector `{provider}` matches multiple installed versions"
             ),
         };
-        let key = installation.address.to_string().clone();
+        let key = installation.address.to_string();
         let instance = TerraformProvider::launch(installation)
             .await
             .with_context(|| format!("failed to launch Terraform provider `{key}`"))?;
@@ -86,13 +91,12 @@ impl TerraformAdapter {
         Ok(())
     }
 
+    /// Launches every discovered provider, failing if multiple versions share the same address.
     pub async fn launch_all_providers(&mut self) -> Result<()> {
         let installations = self.installations.clone();
         let mut sources = BTreeMap::<String, usize>::new();
         for installation in &installations {
-            *sources
-                .entry(installation.address.to_string().clone())
-                .or_default() += 1;
+            *sources.entry(installation.address.to_string()).or_default() += 1;
         }
         for installation in installations {
             if sources[&installation.address.to_string()] > 1 {
@@ -107,6 +111,7 @@ impl TerraformAdapter {
         Ok(())
     }
 
+    /// Gracefully stops all running Terraform provider child processes.
     pub async fn shutdown(&mut self) -> Result<()> {
         let mut errors = Vec::new();
         for (source, provider) in &mut self.running {
@@ -123,10 +128,12 @@ impl TerraformAdapter {
         Ok(())
     }
 
+    /// Returns a read-only map of running providers keyed by full `registry/author/name` address.
     pub fn running_providers(&self) -> &BTreeMap<String, TerraformProvider> {
         &self.running
     }
 
+    /// Returns a mutable map of running providers keyed by full `registry/author/name` address.
     pub fn running_providers_mut(&mut self) -> &mut BTreeMap<String, TerraformProvider> {
         &mut self.running
     }

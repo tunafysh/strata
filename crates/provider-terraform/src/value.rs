@@ -9,6 +9,10 @@ use crate::protocol::generated::DynamicValue;
 const MSGPACK_EXTENSION_KEY: &str = "$terraform_msgpack_extension";
 const MSGPACK_BINARY_KEY: &str = "$terraform_msgpack_binary";
 
+/// Decodes a Terraform `DynamicValue` (JSON or MessagePack) into `serde_json::Value`.
+///
+/// MessagePack binary and extension values are preserved using `$terraform_msgpack_*` markers
+/// so they survive round-tripping through JSON state.
 pub fn decode_dynamic(value: &DynamicValue) -> Result<Value> {
     match (value.json.is_empty(), value.msgpack.is_empty()) {
         (false, true) => serde_json::from_slice(&value.json)
@@ -29,8 +33,10 @@ pub fn decode_dynamic(value: &DynamicValue) -> Result<Value> {
     }
 }
 
+/// Encodes a `serde_json::Value` into a Terraform `DynamicValue`, switching to MessagePack
+/// when `$terraform_msgpack_extension` or `$terraform_msgpack_binary` markers are present.
 pub fn encode_dynamic(value: &Value) -> Result<DynamicValue> {
-    if contains_messagepack_extension(value) || contains_messagepack_binary(value) {
+    if requires_messagepack_encoding(value) {
         let value = json_to_messagepack(value)?;
         let mut bytes = Vec::new();
         rmpv::encode::write_value(&mut bytes, &value)
@@ -155,29 +161,19 @@ fn json_to_messagepack(value: &Value) -> Result<MessagePackValue> {
     }
 }
 
-fn contains_messagepack_extension(value: &Value) -> bool {
+fn requires_messagepack_encoding(value: &Value) -> bool {
     match value {
         Value::Object(object) => {
             object.contains_key(MSGPACK_EXTENSION_KEY)
-                || object.values().any(contains_messagepack_extension)
+                || object.contains_key(MSGPACK_BINARY_KEY)
+                || object.values().any(requires_messagepack_encoding)
         }
-        Value::Array(values) => values.iter().any(contains_messagepack_extension),
+        Value::Array(values) => values.iter().any(requires_messagepack_encoding),
         _ => false,
     }
 }
 
-fn contains_messagepack_binary(value: &Value) -> bool {
-    match value {
-        Value::Object(object) => {
-            object.contains_key(MSGPACK_BINARY_KEY)
-                || object.values().any(contains_messagepack_binary)
-        }
-        Value::Array(values) => values.iter().any(contains_messagepack_binary),
-        _ => false,
-    }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -187,7 +183,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     encoded
 }
 
-fn hex_decode(encoded: &str) -> Result<Vec<u8>> {
+pub(crate) fn hex_decode(encoded: &str) -> Result<Vec<u8>> {
     if !encoded.len().is_multiple_of(2) {
         bail!("invalid hexadecimal Terraform MessagePack data");
     }

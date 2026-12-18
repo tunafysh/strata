@@ -3898,6 +3898,7 @@ dependencies = [
  "starlark",
  "strata-core",
  "tera",
+ "tracing",
 ]
 
 [[package]]
@@ -3941,6 +3942,7 @@ dependencies = [
  "strata-config",
  "strata-engine",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3977,6 +3979,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "strata-core",
+ "tracing",
  "wasmtime",
  "wasmtime-wasi",
 ]
@@ -4024,6 +4027,7 @@ dependencies = [
  "strata-core",
  "tokio",
  "toml",
+ "tracing",
  "url",
  "zip",
 ]

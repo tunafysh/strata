@@ -30,6 +30,7 @@ pub(crate) mod bindings {
     });
 }
 
+/// Per-instance WASI and host capability state attached to a Wasmtime [`Store`].
 pub struct ProviderState {
     wasi: WasiCtx,
     table: ResourceTable,
@@ -39,8 +40,18 @@ pub struct ProviderState {
 impl bindings::strata::process::process::Host for ProviderState {
     fn execute(&mut self, cmd: Command) -> Result<Output, wasmtime::component::__internal::String> {
         if !self.process_enabled {
+            tracing::warn!(
+                program = %cmd.program,
+                "Blocked provider process execution because process capability is disabled"
+            );
             return Err("process capability is disabled".into());
         }
+
+        tracing::debug!(
+            program = %cmd.program,
+            arg_count = cmd.args.len(),
+            "Executing provider host process command"
+        );
 
         let result = process::Command::new(cmd.program)
             .args(cmd.args)
@@ -69,12 +80,15 @@ impl WasiView for ProviderState {
     }
 }
 
+/// Instantiated WebAssembly provider component bound to its Wasmtime store.
 pub struct ProviderInstance {
     pub store: Store<ProviderState>,
     pub instance: ProviderWorld,
 }
 
 impl ProviderInstance {
+    /// Passes provider-level JSON configuration to the WASM component's `configure` export.
+    #[tracing::instrument(level = "debug", skip(self, config))]
     pub fn configure(&mut self, config: &str) -> anyhow::Result<()> {
         let provider = self.instance.strata_provider_provider();
 
@@ -83,6 +97,8 @@ impl ProviderInstance {
         result.map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))
     }
 
+    /// Queries the provider's JSON schema definition via `get-schema`.
+    #[tracing::instrument(level = "debug", skip(self))]
     pub fn get_schema(&mut self) -> anyhow::Result<String> {
         let provider = self.instance.strata_provider_provider();
 
@@ -91,6 +107,12 @@ impl ProviderInstance {
         result.map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))
     }
 
+    /// Reads live state for `address` from the provider, returning `None` if absent.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self),
+        fields(resource_id = %address, resource_type = %resource_type.0)
+    )]
     pub fn read(
         &mut self,
         address: &str,
@@ -123,6 +145,8 @@ impl ProviderInstance {
         }))
     }
 
+    /// Executes a `Create`, `Update`, or `Delete` resource operation against the provider component.
+    #[tracing::instrument(level = "debug", skip(self, input), fields(?operation))]
     pub fn execute(
         &mut self,
         operation: ResourceOperation,
@@ -218,13 +242,16 @@ fn from_wit_state(
     })
 }
 
+/// Wasmtime component runtime responsible for loading, caching, and capability-gating WASM providers.
 pub struct ProviderRuntime {
     engine: Engine,
     linker: Linker<ProviderState>,
 }
 
 impl ProviderRuntime {
+    /// Initializes a Wasmtime engine and links WASI p2 plus `strata:process/process` host bindings.
     pub fn new() -> Result<Self> {
+        tracing::debug!("Initializing Wasmtime provider runtime");
         let engine = Engine::default();
         let mut linker = Linker::new(&engine);
         p2::add_to_linker_sync(&mut linker)?;
@@ -237,10 +264,29 @@ impl ProviderRuntime {
         Ok(Self { engine, linker })
     }
 
+    /// Loads a WebAssembly Component from `path`, using the authenticated precompiled `.cwasm` cache.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, path),
+        fields(wasm_path = %path.as_ref().display())
+    )]
     pub fn load(&self, path: impl AsRef<Path>) -> Result<Component> {
         component_cache::load(&self.engine, path.as_ref())
     }
 
+    /// Instantiates `provider` with WASI and process capabilities restricted to `provider.manifest.capabilities`.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, provider),
+        fields(
+            provider = %provider.manifest.address,
+            version = %provider.manifest.version,
+            filesystem = provider.manifest.capabilities.filesystem,
+            network = provider.manifest.capabilities.network,
+            environment = provider.manifest.capabilities.environment,
+            process = provider.manifest.capabilities.process,
+        )
+    )]
     pub fn instantiate(&self, provider: Provider) -> Result<ProviderInstance> {
         let component = self.load(&provider.wasm_path)?;
 

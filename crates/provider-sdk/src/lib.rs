@@ -1,3 +1,6 @@
+//! Guest SDK for building Strata WebAssembly Component providers against the WIT contract.
+
+/// Bindings generated from `wit/provider` for the `strata:provider/provider-world` world.
 pub mod bindings {
     wit_bindgen::generate!({
         path: "./wit/provider",

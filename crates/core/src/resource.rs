@@ -7,16 +7,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
+/// Map of JSON attribute names to values for a resource definition or state.
 pub type ResourceAttributes = Map<String, Value>;
 
+/// Stable resource identifier formatted as `<resource_type>.<name>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ResourceId(pub String);
 
+/// Provider-declared resource type name (for example `local_file`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ResourceType(pub String);
 
+/// Desired resource configuration produced by Starlark evaluation.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceDefinition {
     pub address: ResourceId,
@@ -29,6 +33,7 @@ pub struct ResourceDefinition {
     pub sensitive_attributes: BTreeSet<String>,
 }
 
+/// Persisted or provider-returned state of a managed resource.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceState {
     pub address: ResourceId,
@@ -95,6 +100,7 @@ fn redacted_attributes(
         .collect()
 }
 
+/// Lifecycle operation executed against a provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceOperation {
@@ -104,6 +110,7 @@ pub enum ResourceOperation {
     Delete,
 }
 
+/// Input payload passed to a provider for a [`ResourceOperation`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationInput {
@@ -122,6 +129,7 @@ pub enum OperationInput {
     },
 }
 
+/// Output payload returned by a provider after executing a [`ResourceOperation`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationOutput {
@@ -131,6 +139,7 @@ pub enum OperationOutput {
     Delete,
 }
 
+/// Structured error returned across the provider boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[error("{code}: {message}")]
 pub struct OperationError {
@@ -139,6 +148,7 @@ pub struct OperationError {
     pub retryable: bool,
 }
 
+/// Convenience result alias for provider resource operations.
 pub type OperationResult = Result<OperationOutput, OperationError>;
 
 #[cfg(test)]

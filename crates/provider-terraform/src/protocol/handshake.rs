@@ -7,6 +7,7 @@ pub const MAGIC_COOKIE_KEY: &str = "TF_PLUGIN_MAGIC_COOKIE";
 pub const MAGIC_COOKIE_VALUE: &str =
     "d602bf8f470bc67ca7faa0386276bbdd4330efaf76d1a219cb4d6991ca9872b2";
 
+/// Parsed stdout handshake line emitted by a go-plugin Terraform provider binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handshake {
     pub core_version: u32,
@@ -17,6 +18,7 @@ pub struct Handshake {
 }
 
 impl Handshake {
+    /// Parses and validates a `core|protocol|network|address|grpc|` handshake line.
     pub fn parse(line: &str) -> Result<Self> {
         let mut fields = line
             .trim_end_matches(['\r', '\n'])
