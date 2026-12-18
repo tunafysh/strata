@@ -4,8 +4,6 @@ name: Build Strata
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
     tags:
       - 'v*'
 
