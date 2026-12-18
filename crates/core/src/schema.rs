@@ -14,6 +14,8 @@ pub type SchemaMetadata = Map<String, Value>;
 pub struct ProviderSchema {
     #[serde(default)]
     pub resource_schemas: BTreeMap<String, ResourceSchema>,
+    #[serde(default)]
+    pub data_source_schemas: BTreeMap<String, ResourceSchema>,
     #[serde(flatten)]
     pub metadata: SchemaMetadata,
 }

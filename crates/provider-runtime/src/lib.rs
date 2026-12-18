@@ -1,14 +1,15 @@
-use std::{path::Path, process};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use strata_core::{
     provider::Provider,
     resource::{
-        OperationInput, OperationOutput, ResourceId, ResourceOperation, ResourceState, ResourceType,
+        OperationInput, OperationOutput, ResourceDefinition, ResourceId, ResourceOperation,
+        ResourceState, ResourceType,
     },
 };
 use wasmtime::{
-    Engine, Store,
+    Config, Engine, Store,
     component::{Component, HasSelf, Linker, ResourceTable},
 };
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView, p2};
@@ -27,6 +28,8 @@ pub(crate) mod bindings {
     wasmtime::component::bindgen!({
         path: "../provider-sdk/wit/provider",
         world: "strata:provider/provider-world@0.1.0",
+        imports: { default: async, },
+        exports: { default: async, },
     });
 }
 
@@ -38,7 +41,10 @@ pub struct ProviderState {
 }
 
 impl bindings::strata::process::process::Host for ProviderState {
-    fn execute(&mut self, cmd: Command) -> Result<Output, wasmtime::component::__internal::String> {
+    async fn execute(
+        &mut self,
+        cmd: Command,
+    ) -> Result<Output, wasmtime::component::__internal::String> {
         if !self.process_enabled {
             tracing::warn!(
                 program = %cmd.program,
@@ -53,9 +59,10 @@ impl bindings::strata::process::process::Host for ProviderState {
             "Executing provider host process command"
         );
 
-        let result = process::Command::new(cmd.program)
+        let result = tokio::process::Command::new(cmd.program)
             .args(cmd.args)
             .output()
+            .await
             .map_err(|e| e.to_string())?;
 
         let stdout = String::from_utf8_lossy(&result.stdout).to_string();
@@ -89,20 +96,20 @@ pub struct ProviderInstance {
 impl ProviderInstance {
     /// Passes provider-level JSON configuration to the WASM component's `configure` export.
     #[tracing::instrument(level = "debug", skip(self, config))]
-    pub fn configure(&mut self, config: &str) -> anyhow::Result<()> {
+    pub async fn configure(&mut self, config: &str) -> anyhow::Result<()> {
         let provider = self.instance.strata_provider_provider();
 
-        let result = provider.call_configure(&mut self.store, config)?;
+        let result = provider.call_configure(&mut self.store, config).await?;
 
         result.map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))
     }
 
     /// Queries the provider's JSON schema definition via `get-schema`.
     #[tracing::instrument(level = "debug", skip(self))]
-    pub fn get_schema(&mut self) -> anyhow::Result<String> {
+    pub async fn get_schema(&mut self) -> anyhow::Result<String> {
         let provider = self.instance.strata_provider_provider();
 
-        let result = provider.call_get_schema(&mut self.store)?;
+        let result = provider.call_get_schema(&mut self.store).await?;
 
         result.map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))
     }
@@ -113,13 +120,13 @@ impl ProviderInstance {
         skip(self),
         fields(resource_id = %address, resource_type = %resource_type.0)
     )]
-    pub fn read(
+    pub async fn read(
         &mut self,
         address: &str,
         resource_type: ResourceType,
     ) -> anyhow::Result<Option<ResourceState>> {
         let provider = self.instance.strata_provider_provider();
-        let result = provider.call_read(&mut self.store, address)?;
+        let result = provider.call_read(&mut self.store, address).await?;
         let state = result.map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?;
 
         let Some(state) = state else {
@@ -145,9 +152,25 @@ impl ProviderInstance {
         }))
     }
 
+    /// Queries a data source. This is separate from managed resource refresh.
+    pub async fn read_data_source(
+        &mut self,
+        definition: ResourceDefinition,
+    ) -> anyhow::Result<ResourceState> {
+        let expected_address = definition.address.0.clone();
+        let resource_type = definition.resource_type.clone();
+        let definition = to_wit_definition(definition)?;
+        let provider = self.instance.strata_provider_provider();
+        let result = provider
+            .call_read_data_source(&mut self.store, &definition)
+            .await?;
+        let state = result.map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?;
+        from_wit_state(state, &expected_address, resource_type)
+    }
+
     /// Executes a `Create`, `Update`, or `Delete` resource operation against the provider component.
     #[tracing::instrument(level = "debug", skip(self, input), fields(?operation))]
-    pub fn execute(
+    pub async fn execute(
         &mut self,
         operation: ResourceOperation,
         input: OperationInput,
@@ -159,7 +182,7 @@ impl ProviderInstance {
                 let expected_address = definition.address.0.clone();
                 let resource_type = definition.resource_type.clone();
                 let definition = to_wit_definition(definition)?;
-                let result = provider.call_create(&mut self.store, &definition)?;
+                let result = provider.call_create(&mut self.store, &definition).await?;
                 let state =
                     result.map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
                 Ok(OperationOutput::Create(from_wit_state(
@@ -173,7 +196,9 @@ impl ProviderInstance {
                 let resource_type = desired.resource_type.clone();
                 let current = to_wit_state(current)?;
                 let desired = to_wit_definition(desired)?;
-                let result = provider.call_update(&mut self.store, &current, &desired)?;
+                let result = provider
+                    .call_update(&mut self.store, &current, &desired)
+                    .await?;
                 let state =
                     result.map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
                 Ok(OperationOutput::Update(from_wit_state(
@@ -184,7 +209,7 @@ impl ProviderInstance {
             }
             (ResourceOperation::Delete, OperationInput::Delete { state }) => {
                 let state = to_wit_state(state)?;
-                let result = provider.call_delete(&mut self.store, &state)?;
+                let result = provider.call_delete(&mut self.store, &state).await?;
                 result.map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
                 Ok(OperationOutput::Delete)
             }
@@ -252,9 +277,11 @@ impl ProviderRuntime {
     /// Initializes a Wasmtime engine and links WASI p2 plus `strata:process/process` host bindings.
     pub fn new() -> Result<Self> {
         tracing::debug!("Initializing Wasmtime provider runtime");
-        let engine = Engine::default();
+        let mut config = Config::new();
+        config.wasm_component_model_async(true);
+        let engine = Engine::new(&config)?;
         let mut linker = Linker::new(&engine);
-        p2::add_to_linker_sync(&mut linker)?;
+        p2::add_to_linker_async(&mut linker)?;
 
         bindings::strata::process::process::add_to_linker::<ProviderState, HasSelf<ProviderState>>(
             &mut linker,
@@ -270,8 +297,12 @@ impl ProviderRuntime {
         skip(self, path),
         fields(wasm_path = %path.as_ref().display())
     )]
-    pub fn load(&self, path: impl AsRef<Path>) -> Result<Component> {
-        component_cache::load(&self.engine, path.as_ref())
+    pub async fn load(&self, path: impl AsRef<Path>) -> Result<Component> {
+        let engine = self.engine.clone();
+        let path = path.as_ref().to_owned();
+        tokio::task::spawn_blocking(move || component_cache::load(&engine, &path))
+            .await
+            .context("provider component loading task failed")?
     }
 
     /// Instantiates `provider` with WASI and process capabilities restricted to `provider.manifest.capabilities`.
@@ -287,8 +318,8 @@ impl ProviderRuntime {
             process = provider.manifest.capabilities.process,
         )
     )]
-    pub fn instantiate(&self, provider: Provider) -> Result<ProviderInstance> {
-        let component = self.load(&provider.wasm_path)?;
+    pub async fn instantiate(&self, provider: Provider) -> Result<ProviderInstance> {
+        let component = self.load(&provider.wasm_path).await?;
 
         let mut wasi = WasiCtxBuilder::new();
 
@@ -319,7 +350,8 @@ impl ProviderRuntime {
 
         let mut store = Store::new(&self.engine, state);
 
-        let instance = ProviderWorld::instantiate(&mut store, &component, &self.linker)?;
+        let instance =
+            ProviderWorld::instantiate_async(&mut store, &component, &self.linker).await?;
 
         Ok(ProviderInstance { store, instance })
     }

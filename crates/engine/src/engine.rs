@@ -23,8 +23,8 @@ use thiserror::Error;
 use tracing::instrument;
 
 use crate::providers::{
-    InstalledProvider, ProviderInfo, detect_providers, list_providers, provider_for_type,
-    provider_schemas_for_configuration,
+    InstalledProvider, ProviderInfo, detect_providers, list_providers,
+    provider_for_data_source_type, provider_for_type, provider_schemas_for_configuration,
 };
 
 /// Orchestrates configuration parsing, provider discovery/execution, planning, and state persistence for a Strata project.
@@ -55,23 +55,36 @@ pub struct ApplySummary {
 }
 
 pub trait ProviderOperations: Send {
-    fn execute(
-        &mut self,
+    fn execute<'a>(
+        &'a mut self,
         operation: ResourceOperation,
         input: OperationInput,
-    ) -> Result<OperationOutput>;
+    ) -> Pin<Box<dyn Future<Output = Result<OperationOutput>> + Send + 'a>>;
 
     fn configure<'a>(
         &'a mut self,
         config: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
-    fn requires_replacement(
-        &mut self,
-        _current: &ResourceState,
-        _desired: &ResourceDefinition,
-    ) -> Result<bool> {
-        Ok(false)
+    fn read_data_source<'a>(
+        &'a mut self,
+        definition: ResourceDefinition,
+    ) -> Pin<Box<dyn Future<Output = Result<ResourceState>> + Send + 'a>> {
+        Box::pin(async move {
+            bail!(
+                "provider does not support data sources ({})",
+                definition.resource_type.0
+            )
+        })
+    }
+
+    fn requires_replacement<'a>(
+        &'a mut self,
+        current: ResourceState,
+        desired: ResourceDefinition,
+    ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
+        let _ = (current, desired);
+        Box::pin(async { Ok(false) })
     }
 
     fn shutdown(&mut self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
@@ -90,39 +103,59 @@ struct ExecutionChange {
 }
 
 impl ProviderOperations for ProviderInstance {
-    fn execute(
-        &mut self,
+    fn read_data_source<'a>(
+        &'a mut self,
+        definition: ResourceDefinition,
+    ) -> Pin<Box<dyn Future<Output = Result<ResourceState>> + Send + 'a>> {
+        Box::pin(async move { ProviderInstance::read_data_source(self, definition).await })
+    }
+    fn execute<'a>(
+        &'a mut self,
         operation: ResourceOperation,
         input: OperationInput,
-    ) -> Result<OperationOutput> {
-        ProviderInstance::execute(self, operation, input)
+    ) -> Pin<Box<dyn Future<Output = Result<OperationOutput>> + Send + 'a>> {
+        Box::pin(async move { ProviderInstance::execute(self, operation, input).await })
     }
 
     fn configure<'a>(
         &'a mut self,
         config: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move { self.configure(&serde_json::to_string(&config)?) })
+        Box::pin(async move { self.configure(&serde_json::to_string(&config)?).await })
     }
 }
 
 impl ProviderOperations for TerraformProviderInstance {
-    fn execute(
-        &mut self,
+    fn read_data_source<'a>(
+        &'a mut self,
+        definition: ResourceDefinition,
+    ) -> Pin<Box<dyn Future<Output = Result<ResourceState>> + Send + 'a>> {
+        Box::pin(async move {
+            let result = TerraformProviderInstance::read_data_source(self, &definition).await;
+            for diagnostic in self.take_diagnostics() {
+                tracing::warn!(provider = %self.installation().address, diagnostic = %diagnostic, "Terraform provider warning");
+            }
+            result
+        })
+    }
+    fn execute<'a>(
+        &'a mut self,
         operation: ResourceOperation,
         input: OperationInput,
-    ) -> Result<OperationOutput> {
-        let sensitive_values = sensitive_values_from_input(&input);
-        let result = TerraformProviderInstance::execute(self, operation, input);
-        for diagnostic in self.take_diagnostics() {
-            let diagnostic = redact_sensitive_values(&diagnostic, &sensitive_values);
-            tracing::warn!(
-                provider = %&self.installation().address,
-                diagnostic = %diagnostic,
-                "Terraform provider warning"
-            );
-        }
-        result
+    ) -> Pin<Box<dyn Future<Output = Result<OperationOutput>> + Send + 'a>> {
+        Box::pin(async move {
+            let sensitive_values = sensitive_values_from_input(&input);
+            let result = TerraformProviderInstance::execute(self, operation, input).await;
+            for diagnostic in self.take_diagnostics() {
+                let diagnostic = redact_sensitive_values(&diagnostic, &sensitive_values);
+                tracing::warn!(
+                    provider = %&self.installation().address,
+                    diagnostic = %diagnostic,
+                    "Terraform provider warning"
+                );
+            }
+            result
+        })
     }
 
     fn configure<'a>(
@@ -132,25 +165,28 @@ impl ProviderOperations for TerraformProviderInstance {
         Box::pin(async move { self.configure_async(&config).await })
     }
 
-    fn requires_replacement(
-        &mut self,
-        current: &ResourceState,
-        desired: &ResourceDefinition,
-    ) -> Result<bool> {
-        let sensitive_values = sensitive_values_from_input(&OperationInput::Update {
-            current: current.clone(),
-            desired: desired.clone(),
-        });
-        let result = TerraformProviderInstance::requires_replacement(self, current, desired);
-        for diagnostic in self.take_diagnostics() {
-            let diagnostic = redact_sensitive_values(&diagnostic, &sensitive_values);
-            tracing::warn!(
-                provider = %&self.installation().address,
-                diagnostic = %diagnostic,
-                "Terraform provider warning"
-            );
-        }
-        result
+    fn requires_replacement<'a>(
+        &'a mut self,
+        current: ResourceState,
+        desired: ResourceDefinition,
+    ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
+        Box::pin(async move {
+            let sensitive_values = sensitive_values_from_input(&OperationInput::Update {
+                current: current.clone(),
+                desired: desired.clone(),
+            });
+            let result =
+                TerraformProviderInstance::requires_replacement(self, &current, &desired).await;
+            for diagnostic in self.take_diagnostics() {
+                let diagnostic = redact_sensitive_values(&diagnostic, &sensitive_values);
+                tracing::warn!(
+                    provider = %&self.installation().address,
+                    diagnostic = %diagnostic,
+                    "Terraform provider warning"
+                );
+            }
+            result
+        })
     }
 
     fn shutdown(&mut self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
@@ -254,7 +290,7 @@ impl Engine {
     #[tracing::instrument(level = "debug", skip(self))]
     pub async fn parse_configuration(&mut self) -> Result<Vec<ResourceDefinition>> {
         self.load_providers().await?;
-        self.config_engine.parse()?;
+        self.config_engine.collect_data_sources()?;
 
         let configurations = self.config_engine.provider_configurations();
 
@@ -274,6 +310,47 @@ impl Engine {
             }
         }
 
+        let data_sources = self.config_engine.data_source_definitions();
+        let mut resolved = BTreeMap::new();
+        let mut pending = data_sources;
+        while !pending.is_empty() {
+            let ready = pending.iter().position(|source| {
+                source
+                    .depends_on
+                    .iter()
+                    .all(|dep| resolved.contains_key(&dep.0))
+            });
+            let Some(index) = ready else {
+                bail!("data source dependency cycle or missing dependency detected");
+            };
+            let source = pending.remove(index);
+            let provider_name = provider_for_data_source_type(
+                self.providers
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("providers were not loaded"))?,
+                &source.resource_type,
+            )?;
+            let state = self
+                .run_provider_task(&provider_name, "data source read", move |instance| {
+                    instance.read_data_source(source)
+                })
+                .await?;
+            resolved.insert(state.address.0, serde_json::Value::Object(state.attributes));
+            self.config_engine.set_data_source_results(resolved.clone());
+            if !pending.is_empty() {
+                self.config_engine.collect_data_sources()?;
+                pending = self
+                    .config_engine
+                    .data_source_definitions()
+                    .into_iter()
+                    .filter(|definition| !resolved.contains_key(&definition.address.0))
+                    .collect();
+            }
+        }
+        self.config_engine.set_data_source_results(resolved);
+        // Re-evaluate with provider results so data[type][name] expressions in resource configs
+        // are converted to their final JSON values. This is the same Starlark execution path.
+        self.config_engine.parse()?;
         let definitions = self.config_engine.resource_definitions();
         tracing::debug!(resources = definitions.len(), "Parsed configuration");
         Ok(definitions)
@@ -881,7 +958,9 @@ impl Engine {
         &mut self,
         provider_name: &str,
         task_label: &str,
-        operation: impl FnOnce(&mut dyn ProviderOperations) -> Result<T> + Send + 'static,
+        operation: impl for<'a> FnOnce(
+            &'a mut dyn ProviderOperations,
+        ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
     ) -> Result<T> {
         let mut instance = self
             .providers
@@ -891,18 +970,12 @@ impl Engine {
             .instance
             .take()
             .ok_or_else(|| anyhow::anyhow!("provider `{provider_name}` is already executing"))?;
-        let result = tokio::task::spawn_blocking(move || {
-            let result = operation(instance.as_mut());
-            (instance, result)
-        })
-        .await
-        .context("provider operation task failed")?;
-        let (returned_instance, operation_result) = result;
+        let operation_result = operation(instance.as_mut()).await;
         self.providers
             .as_mut()
             .and_then(|providers| providers.get_mut(provider_name))
             .ok_or_else(|| anyhow::anyhow!("installed provider `{provider_name}` disappeared"))?
-            .instance = Some(returned_instance);
+            .instance = Some(instance);
         operation_result.with_context(|| format!("{task_label} failed"))
     }
 
@@ -930,7 +1003,7 @@ impl Engine {
         desired: ResourceDefinition,
     ) -> Result<bool> {
         self.run_provider_task(provider_name, "provider planning task", move |instance| {
-            instance.requires_replacement(&current, &desired)
+            instance.requires_replacement(current, desired)
         })
         .await
     }

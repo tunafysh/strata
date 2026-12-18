@@ -10,11 +10,18 @@ fn runtime_initializes() {
     );
 }
 
-#[test]
-fn runtime_loads_missing_component() {
+#[tokio::test]
+async fn runtime_initializes_inside_an_existing_tokio_runtime() {
+    let runtime = ProviderRuntime::new().unwrap();
+    tokio::task::yield_now().await;
+    assert!(runtime.load("nonexistent-provider.wasm").await.is_err());
+}
+
+#[tokio::test]
+async fn runtime_loads_missing_component() {
     let runtime = ProviderRuntime::new().unwrap();
 
-    let result = runtime.load("nonexistent-provider.wasm");
+    let result = runtime.load("nonexistent-provider.wasm").await;
 
     assert!(result.is_err());
 }
@@ -40,4 +47,46 @@ fn provider_state_can_enable_process_capability() {
     };
 
     assert!(state.process_enabled);
+}
+
+#[tokio::test]
+async fn async_process_host_call_propagates_disabled_capability_error() {
+    let mut state = ProviderState {
+        wasi: WasiCtxBuilder::new().build(),
+        table: ResourceTable::new(),
+        process_enabled: false,
+    };
+    let error = bindings::strata::process::process::Host::execute(
+        &mut state,
+        Command {
+            program: "unused".to_owned(),
+            args: Vec::new(),
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert!(error.contains("process capability is disabled"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn async_process_host_call_runs_enabled_command() {
+    let mut state = ProviderState {
+        wasi: WasiCtxBuilder::new().build(),
+        table: ResourceTable::new(),
+        process_enabled: true,
+    };
+    let output = bindings::strata::process::process::Host::execute(
+        &mut state,
+        Command {
+            program: "/bin/echo".to_owned(),
+            args: vec!["host-call".to_owned()],
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(output.stdout.trim(), "host-call");
+    assert_eq!(output.exit_code, 0);
 }

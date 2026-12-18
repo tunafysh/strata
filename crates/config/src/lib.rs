@@ -59,6 +59,10 @@ struct ProviderContext<'a> {
     root: &'a Path,
     providers: &'a BTreeMap<String, ProviderSchema>,
     resources: &'a RefCell<BTreeMap<String, ResourceDefinition>>,
+    data_sources: &'a RefCell<BTreeMap<String, ResourceDefinition>>,
+    known_data_sources: &'a RefCell<BTreeSet<String>>,
+    data_source_results: &'a BTreeMap<String, serde_json::Value>,
+    collect_only: bool,
     provider_configs: &'a RefCell<BTreeMap<String, serde_json::Value>>,
     generated_files: &'a RefCell<BTreeMap<PathBuf, String>>,
     diagnostics: Option<&'a RefCell<Vec<ValidationDiagnostic>>>,
@@ -81,6 +85,140 @@ impl fmt::Display for SensitiveString {
 }
 
 starlark_simple_value!(SensitiveString);
+
+#[derive(Allocative, ProvidesStaticType, Serialize)]
+struct DataValue {
+    schema_types: BTreeMap<String, Vec<String>>,
+    declared: BTreeSet<String>,
+    results: BTreeMap<String, String>,
+    collect_only: bool,
+    kind: DataValueKind,
+}
+
+#[derive(Allocative, Debug, ProvidesStaticType, Serialize)]
+enum DataValueKind {
+    Root,
+    Type(String),
+    Attributes { path: String, json: String },
+}
+
+impl fmt::Display for DataValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("data source mapping")
+    }
+}
+
+impl fmt::Debug for DataValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DataValue((provider result))")
+    }
+}
+
+starlark_simple_value!(DataValue);
+
+#[starlark_value(type = "data_namespace")]
+impl<'v> StarlarkValue<'v> for DataValue {
+    fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
+        self.at(heap.alloc(attribute), heap).ok()
+    }
+
+    fn at(&self, index: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+        let key = index.unpack_str().ok_or_else(|| {
+            starlark::Error::new_other(anyhow!("Data source keys must be strings."))
+        })?;
+        match &self.kind {
+            DataValueKind::Root => {
+                if !self.schema_types.contains_key(key) {
+                    return Err(starlark::Error::new_other(anyhow!(
+                        "Unknown data source type `{key}`."
+                    )));
+                }
+                Ok(heap.alloc(DataValue {
+                    schema_types: self.schema_types.clone(),
+                    declared: self.declared.clone(),
+                    results: self.results.clone(),
+                    collect_only: self.collect_only,
+                    kind: DataValueKind::Type(key.to_owned()),
+                }))
+            }
+            DataValueKind::Type(ty) => {
+                let address = format!("{ty}.{key}");
+                let schema = self.schema_types.get(ty).expect("type checked at root");
+                let Some(json) = self.results.get(&address) else {
+                    if self.collect_only {
+                        let placeholder = serde_json::Value::Object(
+                            schema
+                                .iter()
+                                .map(|name| {
+                                    (name.clone(), serde_json::Value::String(String::new()))
+                                })
+                                .collect(),
+                        );
+                        return Ok(heap.alloc(DataValue {
+                            schema_types: self.schema_types.clone(),
+                            declared: self.declared.clone(),
+                            results: self.results.clone(),
+                            collect_only: true,
+                            kind: DataValueKind::Attributes {
+                                path: address,
+                                json: placeholder.to_string(),
+                            },
+                        }));
+                    }
+                    let message = if self.declared.contains(&address) {
+                        format!("Data source `{address}` is unresolved.")
+                    } else {
+                        format!("Unknown data source name `{key}` for type `{ty}`.")
+                    };
+                    return Err(starlark::Error::new_other(anyhow!(message)));
+                };
+                Ok(heap.alloc(DataValue {
+                    schema_types: self.schema_types.clone(),
+                    declared: self.declared.clone(),
+                    results: self.results.clone(),
+                    collect_only: self.collect_only,
+                    kind: DataValueKind::Attributes {
+                        path: address,
+                        json: json.clone(),
+                    },
+                }))
+            }
+            DataValueKind::Attributes { path, json } => {
+                let value: serde_json::Value = serde_json::from_str(json)
+                    .map_err(|e| starlark::Error::new_other(anyhow!(e)))?;
+                let object = value.as_object().ok_or_else(|| {
+                    starlark::Error::new_other(anyhow!(
+                        "Data source result `{path}` is not an object."
+                    ))
+                })?;
+                let value = object.get(key).ok_or_else(|| {
+                    starlark::Error::new_other(anyhow!(
+                        "Data source result `{path}` has no attribute `{key}`."
+                    ))
+                })?;
+                if value.is_object() {
+                    return Ok(heap.alloc(DataValue {
+                        schema_types: self.schema_types.clone(),
+                        declared: self.declared.clone(),
+                        results: self.results.clone(),
+                        collect_only: self.collect_only,
+                        kind: DataValueKind::Attributes {
+                            path: format!("{path}.{key}"),
+                            json: value.to_string(),
+                        },
+                    }));
+                }
+                Ok(heap.alloc(value.clone()))
+            }
+        }
+    }
+
+    fn set_at(&self, _index: Value<'v>, _new_value: Value<'v>) -> starlark::Result<()> {
+        Err(starlark::Error::new_other(anyhow!(
+            "Resolved data source results are read-only."
+        )))
+    }
+}
 
 #[starlark_value(type = "sensitive_string")]
 impl<'v> StarlarkValue<'v> for SensitiveString {
@@ -131,6 +269,63 @@ fn record_or_return_error(
 
 #[starlark_module]
 fn strata_globals(builder: &mut GlobalsBuilder) {
+    fn data_source<'v>(
+        #[starlark(require = pos)] ty: String,
+        #[starlark(require = pos)] name: String,
+        #[starlark(require = pos)] config: DictRef<'v>,
+        #[starlark(default = NoneType)] depends_on: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<NoneType> {
+        let context = provider_context(eval)?;
+        let result = (|| -> anyhow::Result<()> {
+            let matches: Vec<_> = context
+                .providers
+                .iter()
+                .filter(|(_, p)| p.data_source_schemas.contains_key(&ty))
+                .collect();
+            let provider = match matches.as_slice() {
+                [] => bail!("No installed provider supports data source type `{ty}`."),
+                [(_, p)] => *p,
+                _ => bail!("Data source type `{ty}` is ambiguous."),
+            };
+            let (attributes, sensitive_attributes) =
+                validate_config(config, &provider.data_source_schemas[&ty], eval.heap())?;
+            let dependencies = if depends_on.is_none() {
+                Vec::new()
+            } else {
+                ListRef::from_value(depends_on)
+                    .ok_or_else(|| {
+                        anyhow!("`depends_on` must be a list of data source addresses.")
+                    })?
+                    .iter()
+                    .map(|v| {
+                        v.unpack_str()
+                            .map(|s| ResourceId(s.to_owned()))
+                            .ok_or_else(|| anyhow!("`depends_on` entries must be addresses."))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?
+            };
+            let address = format!("{ty}.{name}");
+            let definition = ResourceDefinition {
+                address: ResourceId(address.clone()),
+                resource_type: ResourceType(ty),
+                attributes,
+                depends_on: dependencies,
+                sensitive_attributes,
+            };
+            let mut sources = context
+                .data_sources
+                .try_borrow_mut()
+                .map_err(|_| anyhow!("Data source registry is already borrowed."))?;
+            if sources.insert(address.clone(), definition).is_some() {
+                bail!("Duplicate data source address `{address}`.");
+            }
+            context.known_data_sources.borrow_mut().insert(address);
+            Ok(())
+        })();
+        record_or_return_error(eval, context.diagnostics, result)
+    }
+
     fn provider<'v>(
         #[starlark(require = pos)] name: String,
         #[starlark(require = pos)] config: DictRef<'v>,
@@ -238,7 +433,9 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
                 }
             };
             let schema = &provider.resource_schemas[&ty];
-            let (attributes, sensitive_attributes) = if context.diagnostics.is_some() {
+            let (attributes, sensitive_attributes) = if context.collect_only {
+                (ResourceAttributes::new(), BTreeSet::new())
+            } else if context.diagnostics.is_some() {
                 let (attributes, sensitive_attributes, errors) =
                     collect_config_errors(config, schema, eval.heap());
                 if !errors.is_empty() {
@@ -662,6 +859,10 @@ pub struct StarlarkEngine {
     root: PathBuf,
     providers: BTreeMap<String, ProviderSchema>,
     resources: RefCell<BTreeMap<String, ResourceDefinition>>,
+    data_sources: RefCell<BTreeMap<String, ResourceDefinition>>,
+    known_data_sources: RefCell<BTreeSet<String>>,
+    data_source_results: RefCell<BTreeMap<String, serde_json::Value>>,
+    collect_only: std::cell::Cell<bool>,
     provider_configs: RefCell<BTreeMap<String, serde_json::Value>>,
     generated_files: RefCell<BTreeMap<PathBuf, String>>,
 }
@@ -695,12 +896,30 @@ impl StarlarkEngine {
             generated_files: RefCell::new(BTreeMap::new()),
             provider_configs: RefCell::new(BTreeMap::new()),
             resources: RefCell::new(BTreeMap::new()),
+            data_sources: RefCell::new(BTreeMap::new()),
+            known_data_sources: RefCell::new(BTreeSet::new()),
+            data_source_results: RefCell::new(BTreeMap::new()),
+            collect_only: std::cell::Cell::new(false),
         }
     }
 
     /// Returns a snapshot of all resources registered by the last evaluation.
     pub fn resource_definitions(&self) -> Vec<ResourceDefinition> {
         self.resources.borrow().values().cloned().collect()
+    }
+
+    pub fn data_source_definitions(&self) -> Vec<ResourceDefinition> {
+        self.data_sources.borrow().values().cloned().collect()
+    }
+    pub fn collect_data_sources(&self) -> Result<()> {
+        self.known_data_sources.borrow_mut().clear();
+        self.collect_only.set(true);
+        let result = self.parse();
+        self.collect_only.set(false);
+        result.map(|_| ())
+    }
+    pub fn set_data_source_results(&self, results: BTreeMap<String, serde_json::Value>) {
+        *self.data_source_results.borrow_mut() = results;
     }
 
     /// Parses and evaluates `main.strata` under the project root.
@@ -710,6 +929,7 @@ impl StarlarkEngine {
 
     fn reset_state(&self) {
         self.resources.borrow_mut().clear();
+        self.data_sources.borrow_mut().clear();
         self.provider_configs.borrow_mut().clear();
         self.generated_files.borrow_mut().clear();
     }
@@ -729,10 +949,15 @@ impl StarlarkEngine {
             .with_context(|| format!("failed to resolve project root `{}`", self.root.display()))?;
         let entry = resolve_path(&root, path.as_ref())?;
         self.reset_state();
+        let data_source_results = self.data_source_results.borrow();
         let context = ProviderContext {
             root: &root,
             providers: &self.providers,
             resources: &self.resources,
+            data_sources: &self.data_sources,
+            known_data_sources: &self.known_data_sources,
+            data_source_results: &data_source_results,
+            collect_only: self.collect_only.get(),
             provider_configs: &self.provider_configs,
             generated_files: &self.generated_files,
             diagnostics: None,
@@ -806,11 +1031,16 @@ impl StarlarkEngine {
             }
         };
         self.reset_state();
+        let data_source_results = self.data_source_results.borrow();
         let collector = RefCell::new(Vec::new());
         let context = ProviderContext {
             root: &root,
             providers: &self.providers,
             resources: &self.resources,
+            data_sources: &self.data_sources,
+            known_data_sources: &self.known_data_sources,
+            data_source_results: &data_source_results,
+            collect_only: self.collect_only.get(),
             provider_configs: &self.provider_configs,
             generated_files: &self.generated_files,
             diagnostics: Some(&collector),
@@ -921,6 +1151,30 @@ impl StarlarkEngine {
         let loader = ReturnFileLoader { modules: &modules };
 
         Module::with_temp_heap(|module| -> starlark::Result<FrozenModule> {
+            let mut schema_types = BTreeMap::<String, Vec<String>>::new();
+            for provider in context.providers.values() {
+                for (ty, schema) in &provider.data_source_schemas {
+                    schema_types
+                        .entry(ty.clone())
+                        .or_insert_with(|| schema.attributes.keys().cloned().collect());
+                }
+            }
+            let declared = context.known_data_sources.borrow().clone();
+            let results = context
+                .data_source_results
+                .iter()
+                .map(|(key, value)| (key.clone(), value.to_string()))
+                .collect();
+            module.set(
+                "data",
+                module.heap().alloc(DataValue {
+                    schema_types,
+                    declared,
+                    results,
+                    collect_only: context.collect_only,
+                    kind: DataValueKind::Root,
+                }),
+            );
             {
                 let mut evaluator = Evaluator::new(&module);
                 evaluator.set_loader(&loader);
@@ -1023,6 +1277,144 @@ mod tests {
         let engine = StarlarkEngine::with_root_and_providers(&project.0, providers);
         engine.parse()?;
         Ok(engine.resource_definitions())
+    }
+
+    #[test]
+    fn data_source_results_are_available_to_resource_expressions_on_second_evaluation() {
+        let project = TestProject::new();
+        project.write(
+            "main.strata",
+            r#"
+data_source("lookup", "demo", {})
+data_source("lookup", "other", {})
+resource("bucket", "demo", {"name": data["lookup"]["demo"]["id"], "other": data["lookup"]["other"].id})
+"#,
+        );
+        let provider = serde_json::from_value::<ProviderSchema>(serde_json::json!({
+            "resource_schemas": {"bucket": {"attributes": {"name": {"type": "string", "required": true}, "other": {"type": "string", "required": true}}}},
+            "data_source_schemas": {"lookup": {"attributes": {"id": {"type": "string", "computed": true}}}}
+        })).unwrap();
+        let engine = StarlarkEngine::with_root_and_providers(
+            &project.0,
+            BTreeMap::from([("test".to_owned(), provider)]),
+        );
+        engine.collect_data_sources().unwrap();
+        assert_eq!(engine.data_source_definitions().len(), 2);
+        engine.set_data_source_results(BTreeMap::from([
+            (
+                "lookup.demo".to_owned(),
+                serde_json::json!({"id": "resolved"}),
+            ),
+            (
+                "lookup.other".to_owned(),
+                serde_json::json!({"id": "second"}),
+            ),
+        ]));
+        engine.parse().unwrap();
+        assert_eq!(
+            engine.resource_definitions()[0].attributes["name"],
+            "resolved"
+        );
+        assert_eq!(
+            engine.resource_definitions()[0].attributes["other"],
+            "second"
+        );
+    }
+
+    #[test]
+    fn global_data_mapping_supports_the_documented_ami_expression() {
+        let project = TestProject::new();
+        project.write(
+            "main.strata",
+            r#"
+data_source("aws_ami", "ubuntu", {"most_recent": True})
+ami_id = data["aws_ami"]["ubuntu"]["id"]
+"#,
+        );
+        let provider = serde_json::from_value::<ProviderSchema>(serde_json::json!({
+            "data_source_schemas": {"aws_ami": {"attributes": {
+                "most_recent": {"type": "boolean"},
+                "id": {"type": "string", "computed": true}
+            }}}
+        }))
+        .unwrap();
+        let engine = StarlarkEngine::with_root_and_providers(
+            &project.0,
+            BTreeMap::from([("aws".to_owned(), provider)]),
+        );
+        engine.collect_data_sources().unwrap();
+        engine.set_data_source_results(BTreeMap::from([(
+            "aws_ami.ubuntu".to_owned(),
+            serde_json::json!({"id": "ami-123"}),
+        )]));
+        let module = engine.parse().unwrap();
+        assert_eq!(module.get("ami_id").unwrap().unpack_str(), Some("ami-123"));
+    }
+
+    #[test]
+    fn data_namespace_reports_unknown_types_names_unresolved_sources_and_missing_attributes() {
+        let project = TestProject::new();
+        let provider = serde_json::from_value::<ProviderSchema>(serde_json::json!({
+            "data_source_schemas": {"lookup": {"attributes": {"id": {"type": "string", "computed": true}}}}
+        })).unwrap();
+        let engine = StarlarkEngine::with_root_and_providers(
+            &project.0,
+            BTreeMap::from([("test".to_owned(), provider)]),
+        );
+        for (source, expected) in [
+            (
+                "x = data[\"missing\"]",
+                "Unknown data source type `missing`",
+            ),
+            (
+                "x = data[\"lookup\"][\"missing\"]",
+                "Unknown data source name `missing`",
+            ),
+            (
+                "data_source(\"lookup\", \"known\", {})\nx = data[\"lookup\"][\"known\"]",
+                "unresolved",
+            ),
+            (
+                "data_source(\"lookup\", \"known\", {})\nx = data[\"lookup\"][\"known\"][\"missing\"]",
+                "no attribute `missing`",
+            ),
+        ] {
+            project.write("main.strata", source);
+            if source.starts_with("data_source(") {
+                if expected.contains("no attribute") {
+                    project.write("main.strata", "data_source(\"lookup\", \"known\", {})\n");
+                    engine.collect_data_sources().unwrap();
+                    engine.set_data_source_results(BTreeMap::from([(
+                        "lookup.known".to_owned(),
+                        serde_json::json!({"id": "value"}),
+                    )]));
+                    project.write("main.strata", source);
+                } else {
+                    engine.collect_data_sources().unwrap();
+                }
+            }
+            let error = engine.parse().unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "expected `{expected}` in {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn data_namespace_is_read_only() {
+        let project = TestProject::new();
+        project.write("main.strata", "data[\"lookup\"][\"known\"] = {}\n");
+        let provider = serde_json::from_value::<ProviderSchema>(serde_json::json!({
+            "data_source_schemas": {"lookup": {"attributes": {}}}
+        }))
+        .unwrap();
+        let engine = StarlarkEngine::with_root_and_providers(
+            &project.0,
+            BTreeMap::from([("test".to_owned(), provider)]),
+        );
+        let error = engine.parse().unwrap_err();
+        assert!(format!("{error:#}").contains("read-only"));
     }
 
     impl Drop for TestProject {

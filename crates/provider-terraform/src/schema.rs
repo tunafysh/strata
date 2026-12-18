@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use strata_core::schema::{
     AttributeSchema, AttributeType, ProviderSchema, ResourceSchema, SchemaMetadata,
 };
@@ -11,7 +11,7 @@ use crate::protocol::generated::{
 };
 
 /// Translates a Terraform `GetProviderSchema` response into Strata's [`ProviderSchema`],
-/// preserving Terraform-only metadata (data sources, capabilities, schema version) in `metadata`.
+/// preserving Terraform-only provider capabilities and schema version metadata.
 pub fn translate_provider_schema(response: &GetProviderSchemaResponse) -> Result<ProviderSchema> {
     let mut resource_schemas = BTreeMap::new();
     for (name, resource) in &response.resource_schemas {
@@ -19,18 +19,6 @@ pub fn translate_provider_schema(response: &GetProviderSchemaResponse) -> Result
     }
 
     let mut metadata = SchemaMetadata::new();
-    let mut data_sources = Map::new();
-    for (name, data_source) in &response.data_source_schemas {
-        data_sources.insert(
-            name.clone(),
-            serde_json::to_value(translate_schema(data_source)?)
-                .context("failed to serialize translated Terraform data-source schema")?,
-        );
-    }
-    metadata.insert(
-        "data_source_schemas".to_owned(),
-        Value::Object(data_sources),
-    );
     if let Some(provider) = &response.provider {
         metadata.insert(
             "provider_schema".to_owned(),
@@ -56,6 +44,11 @@ pub fn translate_provider_schema(response: &GetProviderSchemaResponse) -> Result
 
     Ok(ProviderSchema {
         resource_schemas,
+        data_source_schemas: response
+            .data_source_schemas
+            .iter()
+            .map(|(name, schema)| Ok((name.clone(), translate_schema(schema)?)))
+            .collect::<Result<_>>()?,
         metadata,
     })
 }
@@ -366,6 +359,10 @@ mod tests {
             translated.resource_schemas["example_item"].attributes["items"].metadata["terraform_type"],
             json!(["set", "string"])
         );
-        assert!(translated.metadata["data_source_schemas"]["example_lookup"].is_object());
+        assert!(
+            translated.data_source_schemas["example_lookup"]
+                .attributes
+                .is_empty()
+        );
     }
 }

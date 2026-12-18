@@ -25,6 +25,9 @@ interface provider {
     read: func(address: string) ->
         result<option<resource-state>, provider-error>;
 
+    read-data-source: func(definition: resource-definition) ->
+        result<resource-state, provider-error>;
+
     create: func(definition: resource-definition) ->
         result<resource-state, provider-error>;
 

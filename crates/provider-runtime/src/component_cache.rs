@@ -18,7 +18,8 @@ const CACHE_MAGIC: &[u8; 8] = b"STRATACP";
 const CACHE_HEADER_SIZE: usize = 8 + 32 + 32 + 32;
 // Keep in sync with the exact Wasmtime version pinned in provider-runtime/Cargo.toml.
 const WASMTIME_VERSION: &str = "51.0.1";
-const COMPILATION_SETTINGS: &[u8] = b"wasmtime-engine-default-v1;component-model;default-features";
+const COMPILATION_SETTINGS: &[u8] =
+    b"wasmtime-engine-51.0.1;component-model-async;default-features";
 const AUTH_KEY_SIZE: usize = 32;
 
 type HmacSha256 = Hmac<Sha256>;

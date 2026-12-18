@@ -90,9 +90,11 @@ pub(super) async fn detect_providers(
             let provider_name = provider.manifest.address.name.clone();
             let mut instance = runtime
                 .instantiate(provider)
+                .await
                 .with_context(|| format!("failed to instantiate provider `{provider_name}`"))?;
             let schema_json = instance
                 .get_schema()
+                .await
                 .with_context(|| format!("failed to get schema from provider `{provider_name}`"))?;
             let schema = serde_json::from_str(&schema_json).with_context(|| {
                 format!("provider `{provider_name}` returned an invalid schema")
@@ -208,6 +210,34 @@ pub(super) fn provider_for_type(
         None => bail!(
             "resource type `{}` is supported by multiple installed providers",
             resource_type.0
+        ),
+    }
+}
+
+pub(super) fn provider_for_data_source_type(
+    providers: &BTreeMap<String, InstalledProvider>,
+    resource_type: &ResourceType,
+) -> Result<String> {
+    let matches = providers
+        .iter()
+        .filter(|(_, provider)| {
+            provider
+                .schema
+                .data_source_schemas
+                .contains_key(&resource_type.0)
+        })
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [] => bail!(
+            "no installed provider supports data source type `{}`",
+            resource_type.0
+        ),
+        [provider] => Ok(provider.clone()),
+        _ => bail!(
+            "data source type `{}` is ambiguous across providers: {}",
+            resource_type.0,
+            matches.join(", ")
         ),
     }
 }

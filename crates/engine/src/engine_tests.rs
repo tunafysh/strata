@@ -50,84 +50,108 @@ struct MockProvider {
 }
 
 impl ProviderOperations for MockProvider {
-    fn execute(
-        &mut self,
+    fn read_data_source<'a>(
+        &'a mut self,
+        definition: ResourceDefinition,
+    ) -> Pin<Box<dyn Future<Output = Result<ResourceState>> + Send + 'a>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((ResourceOperation::Read, definition.address.0.clone()));
+            Ok(ResourceState {
+                address: definition.address,
+                resource_type: definition.resource_type,
+                attributes: serde_json::json!({"id": "from-data-source"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                depends_on: Vec::new(),
+                sensitive_attributes: Default::default(),
+                provider_metadata: Default::default(),
+            })
+        })
+    }
+    fn execute<'a>(
+        &'a mut self,
         operation: ResourceOperation,
         input: OperationInput,
-    ) -> Result<OperationOutput> {
-        let address = match &input {
-            OperationInput::Create { definition } => definition.address.0.clone(),
-            OperationInput::Update { desired, .. } => desired.address.0.clone(),
-            OperationInput::Delete { state } => state.address.0.clone(),
-            OperationInput::Read { address } => address.0.clone(),
-        };
-        self.calls
-            .lock()
-            .unwrap()
-            .push((operation, address.clone()));
-        let selected_failure = self.fail_on.as_deref() == Some(address.as_str())
-            && self
-                .fail_operation
-                .is_none_or(|failed_operation| failed_operation == operation);
-        let create_value_failure = matches!(
-            &input,
-            OperationInput::Create { definition }
-                if self.fail_create_value.as_ref().is_some_and(|value| {
-                    definition.attributes.get("value") == Some(&serde_json::json!(value))
-                })
-        );
-        if selected_failure || create_value_failure {
-            let sensitive_value = match &input {
-                OperationInput::Create { definition } => definition
-                    .sensitive_attributes
-                    .iter()
-                    .find_map(|name| definition.attributes.get(name)),
-                OperationInput::Update { desired, .. } => desired
-                    .sensitive_attributes
-                    .iter()
-                    .find_map(|name| desired.attributes.get(name)),
-                OperationInput::Delete { state } => state
-                    .sensitive_attributes
-                    .iter()
-                    .find_map(|name| state.attributes.get(name)),
-                OperationInput::Read { .. } => None,
+    ) -> Pin<Box<dyn Future<Output = Result<OperationOutput>> + Send + 'a>> {
+        Box::pin(async move {
+            let address = match &input {
+                OperationInput::Create { definition } => definition.address.0.clone(),
+                OperationInput::Update { desired, .. } => desired.address.0.clone(),
+                OperationInput::Delete { state } => state.address.0.clone(),
+                OperationInput::Read { address } => address.0.clone(),
             };
-            if let Some(value) = sensitive_value {
-                bail!("mock provider failure: {value}");
+            self.calls
+                .lock()
+                .unwrap()
+                .push((operation, address.clone()));
+            let selected_failure = self.fail_on.as_deref() == Some(address.as_str())
+                && self
+                    .fail_operation
+                    .is_none_or(|failed_operation| failed_operation == operation);
+            let create_value_failure = matches!(
+                &input,
+                OperationInput::Create { definition }
+                    if self.fail_create_value.as_ref().is_some_and(|value| {
+                        definition.attributes.get("value") == Some(&serde_json::json!(value))
+                    })
+            );
+            if selected_failure || create_value_failure {
+                let sensitive_value = match &input {
+                    OperationInput::Create { definition } => definition
+                        .sensitive_attributes
+                        .iter()
+                        .find_map(|name| definition.attributes.get(name)),
+                    OperationInput::Update { desired, .. } => desired
+                        .sensitive_attributes
+                        .iter()
+                        .find_map(|name| desired.attributes.get(name)),
+                    OperationInput::Delete { state } => state
+                        .sensitive_attributes
+                        .iter()
+                        .find_map(|name| state.attributes.get(name)),
+                    OperationInput::Read { .. } => None,
+                };
+                if let Some(value) = sensitive_value {
+                    bail!("mock provider failure: {value}");
+                }
+                bail!("mock provider failure");
             }
-            bail!("mock provider failure");
-        }
 
-        match (operation, input) {
-            (ResourceOperation::Create, OperationInput::Create { definition }) => {
-                let mut attributes = definition.attributes;
-                attributes.insert("provider_result".to_owned(), serde_json::json!("created"));
-                Ok(OperationOutput::Create(ResourceState {
-                    address: definition.address,
-                    resource_type: definition.resource_type,
-                    attributes,
-                    depends_on: Vec::new(),
-                    sensitive_attributes: definition.sensitive_attributes,
-                    provider_metadata: Default::default(),
-                }))
+            match (operation, input) {
+                (ResourceOperation::Create, OperationInput::Create { definition }) => {
+                    let mut attributes = definition.attributes;
+                    attributes.insert("provider_result".to_owned(), serde_json::json!("created"));
+                    Ok(OperationOutput::Create(ResourceState {
+                        address: definition.address,
+                        resource_type: definition.resource_type,
+                        attributes,
+                        depends_on: Vec::new(),
+                        sensitive_attributes: definition.sensitive_attributes,
+                        provider_metadata: Default::default(),
+                    }))
+                }
+                (ResourceOperation::Update, OperationInput::Update { desired, .. }) => {
+                    let mut attributes = desired.attributes;
+                    attributes.insert("provider_result".to_owned(), serde_json::json!("updated"));
+                    Ok(OperationOutput::Update(ResourceState {
+                        address: desired.address,
+                        resource_type: desired.resource_type,
+                        attributes,
+                        depends_on: Vec::new(),
+                        sensitive_attributes: desired.sensitive_attributes,
+                        provider_metadata: Default::default(),
+                    }))
+                }
+                (ResourceOperation::Delete, OperationInput::Delete { .. }) => {
+                    Ok(OperationOutput::Delete)
+                }
+                _ => bail!("unexpected mock operation input"),
             }
-            (ResourceOperation::Update, OperationInput::Update { desired, .. }) => {
-                let mut attributes = desired.attributes;
-                attributes.insert("provider_result".to_owned(), serde_json::json!("updated"));
-                Ok(OperationOutput::Update(ResourceState {
-                    address: desired.address,
-                    resource_type: desired.resource_type,
-                    attributes,
-                    depends_on: Vec::new(),
-                    sensitive_attributes: desired.sensitive_attributes,
-                    provider_metadata: Default::default(),
-                }))
-            }
-            (ResourceOperation::Delete, OperationInput::Delete { .. }) => {
-                Ok(OperationOutput::Delete)
-            }
-            _ => bail!("unexpected mock operation input"),
-        }
+        })
     }
 
     fn configure<'a>(
@@ -137,12 +161,12 @@ impl ProviderOperations for MockProvider {
         Box::pin(async { Ok(()) })
     }
 
-    fn requires_replacement(
-        &mut self,
-        _current: &ResourceState,
-        _desired: &ResourceDefinition,
-    ) -> Result<bool> {
-        Ok(self.fail_create_value.is_some())
+    fn requires_replacement<'a>(
+        &'a mut self,
+        _current: ResourceState,
+        _desired: ResourceDefinition,
+    ) -> Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>> {
+        Box::pin(async move { Ok(self.fail_create_value.is_some()) })
     }
 }
 
@@ -182,6 +206,9 @@ fn apply_test_engine_with_failure(
                     "value": {"type": "string", "required": true}
                 }
             }
+        },
+        "data_source_schemas": {
+            "lookup": {"attributes": {"id": {"type": "string", "computed": true}}}
         }
     }))
     .unwrap();
@@ -207,6 +234,31 @@ fn apply_test_engine_with_failure(
     };
 
     (engine, calls)
+}
+
+#[tokio::test]
+async fn data_sources_resolve_before_resources_and_never_enter_state() {
+    let project = TestProject::new();
+    let (mut engine, calls) = apply_test_engine(
+        &project,
+        r#"data_source("lookup", "chosen", {})
+resource("thing", "created", {"value": data["lookup"]["chosen"]["id"]})"#,
+        Vec::new(),
+        None,
+    );
+    engine.apply().await.unwrap();
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![
+            (ResourceOperation::Read, "lookup.chosen".to_owned()),
+            (ResourceOperation::Create, "thing.created".to_owned()),
+        ]
+    );
+    let state = engine.load_state().unwrap();
+    assert_eq!(state.len(), 1);
+    assert_eq!(state[0].address.0, "thing.created");
+    assert_eq!(state[0].attributes["value"], "from-data-source");
 }
 
 fn resource_state(address: &str, value: &str) -> ResourceState {
@@ -373,6 +425,8 @@ fn engine_creation_defers_provider_instantiation_until_configuration_is_parsed()
         provider_dir.join("manifest.toml"),
         r#"
 name = "unused"
+author = "test"
+registry = "example"
 version = "0.1.0"
 api_version = "0.1.0"
 
@@ -392,7 +446,10 @@ process = false
     assert!(engine.providers.is_none());
     assert!(!provider_dir.join("data").exists());
     let error = block_on(engine.parse_configuration()).unwrap_err();
-    assert!(format!("{error:#}").contains("failed to compile provider WASM"));
+    assert!(
+        format!("{error:#}").contains("failed to compile provider WASM"),
+        "{error:#}"
+    );
     assert!(provider_dir.join("data").exists());
 }
 
