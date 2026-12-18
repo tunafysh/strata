@@ -4,7 +4,7 @@ members = ["crates/cli","crates/engine", "crates/provider-sdk", "crates/config",
 exclude = ["examples/file-provider"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 
 [workspace.dependencies]
 anyhow = "1.0.105"

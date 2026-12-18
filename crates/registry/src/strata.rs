@@ -37,8 +37,9 @@ pub struct RegistryProvider {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StrataRegistry {
     pub api_version: u16,
-    pub base_url: Url,
     pub providers: BTreeMap<String, RegistryProvider>,
+    #[serde(skip)]
+    pub base_url: Url,
 }
 
 /// Verified WASM binary and TOML manifest downloaded from a Strata registry.
