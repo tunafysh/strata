@@ -330,7 +330,7 @@ impl TerraformRegistryClient {
                 )
             })?;
 
-        let executable = installation_dir.join("provider");
+        let executable = PathBuf::from("provider");
 
         tokio::fs::write(&executable, executable_bytes)
             .await
