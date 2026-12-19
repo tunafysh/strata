@@ -33,12 +33,16 @@ pub struct RegistryProvider {
     pub path: String,
 }
 
+fn default_base_url() -> Url {
+    Url::parse("https://example.com").unwrap()
+}
+
 /// Decoded `registry.json` index from a decentralized Strata provider registry.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StrataRegistry {
     pub api_version: u16,
     pub providers: BTreeMap<String, RegistryProvider>,
-    #[serde(skip)]
+    #[serde(skip, default = "default_base_url")]
     pub base_url: Url,
 }
 
