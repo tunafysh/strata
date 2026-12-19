@@ -100,19 +100,15 @@ impl RemoteProviderAddress {
             }
         }
 
-        match matches.len() {
-            0 => bail!(
+        if matches.is_empty() {
+            bail!(
                 "provider {}/{} was not found in configured Terraform registries",
                 self.author,
                 self.name
-            ),
-            1 => Ok(matches.remove(0)),
-            _ => bail!(
-                "provider {}/{} exists in multiple Terraform registries; specify one explicitly",
-                self.author,
-                self.name
-            ),
+            );
         }
+
+        Ok(matches.remove(0))
     }
     pub async fn resolve(&self, config: &StrataConfiguration) -> Result<ProviderAddress> {
         let strata_registries = config.strata_registries.clone();

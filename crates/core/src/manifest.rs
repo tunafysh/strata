@@ -56,7 +56,6 @@ impl std::fmt::Display for ProviderAddress {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
-    #[serde(flatten)]
     pub address: ProviderAddress,
     pub version: String,
     pub api_version: String,

@@ -25,11 +25,11 @@ impl Default for StrataConfiguration {
 
         terraform_registries.insert(
             "opentofu".to_owned(),
-            "https://registry.opentofu.org/".to_owned(),
+            "registry.opentofu.org".to_owned(),
         );
         terraform_registries.insert(
             "terraform".to_owned(),
-            "https://registry.terraform.io/".to_owned(),
+            "registry.terraform.io".to_owned(),
         );
 
         Self {

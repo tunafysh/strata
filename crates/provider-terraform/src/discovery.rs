@@ -20,7 +20,6 @@ pub struct TerraformProviderInstallation {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ProviderManifest {
-    #[serde(flatten)] // this caused me so much pain to fix...
     address: ProviderAddress,
     version: String,
     platform: String,
