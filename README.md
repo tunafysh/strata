@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://strata.tunafysh.dev/logo-bg.svg" alt="Strata logo" width="180">
+  <img src="https://strata.tunafysh.dev/logo-dark.svg" alt="Strata logo" width="180">
 </p>
 
 # Strata
