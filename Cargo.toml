@@ -13,6 +13,7 @@ members = [
     "crates/provider-terraform",
     "crates/registry",
 ]
+default-members = ["crates/cli"]
 exclude = ["examples/file-provider"]
 
 [workspace.package]
@@ -22,6 +23,8 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/tunafysh/strata"
 homepage = "https://strata.tunafysh.dev"
 readme = "README.md"
+description = "Infrastructure orchestration engine written in Rust, configurable with Starlark and compatible with Terraform providers."
+documentation = "https://strata.tunafysh.dev/docs"
 
 [workspace.dependencies]
 strata-cli = { path = "crates/cli", version = "1.0.1" }

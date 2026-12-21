@@ -3,6 +3,10 @@ name = "strata-cli"
 version.workspace = true
 edition = "2024"
 license.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 
 [[bin]]
 name = "strata"

@@ -45,7 +45,7 @@ irm https://strata.tunafysh.dev/install.ps1 | iex
 If you have the Rust toolchain installed:
 
 ```bash
-cargo install strata
+cargo install --git https://github.com/tunafysh/strata strata-cli
 ```
 
 ### Prebuilt binaries
