@@ -41,7 +41,13 @@ irm https://strata.tunafysh.dev/install | iex
 ```
 
 >[!NOTE]
->The url is an endpoint so it automatically detects if its client is powershell or curl and outputs their respective script. You can take a look at the scripts, they're here if you're privacy conscious but dw, i have no intention of targeting you. I would have had bigger fish to catch anyway :D
+>The installation URL is an endpoint that automatically detects your shell and serves the appropriate installation script.
+>
+>If you're privacy-conscious, you're welcome to inspect the scripts before running them. They're publicly available in here.
+>
+>No funny business. I've got better things to do anyway. :D
+>
+>[bash](install.sh) [pwsh](install.ps1)
 
 ### Cargo
 
