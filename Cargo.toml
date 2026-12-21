@@ -24,6 +24,17 @@ homepage = "https://strata.tunafysh.dev"
 readme = "README.md"
 
 [workspace.dependencies]
+strata-cli = { path = "crates/cli", version = "1.0.1" }
+strata-config = { path = "crates/config", version = "1.0.1" }
+strata-core = { path = "crates/core", version = "1.0.1" }
+strata-engine = { path = "crates/engine", version = "1.0.1" }
+strata-lsp = { path = "crates/lsp-server", version = "1.0.1" }
+strata-mcp = { path = "crates/mcp-server", version = "1.0.1" }
+strata-planner = { path = "crates/planner", version = "1.0.1" }
+strata-provider-runtime = { path = "crates/provider-runtime", version = "1.0.1" }
+strata-provider-sdk = { path = "crates/provider-sdk", version = "0.1.0" }
+strata-provider-terraform = { path = "crates/provider-terraform", version = "1.0.1" }
+strata-registry = { path = "crates/registry", version = "1.0.1" }
 anyhow = "1.0.105"
 thiserror = "2.0.21"
 tracing = "0.1.44"

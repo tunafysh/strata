@@ -11,7 +11,7 @@ getrandom.workspace = true
 hmac.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-strata-core = { path = "../core" }
+strata-core.workspace = true
 tracing.workspace = true
 wasmtime = { version = "=51.0.1", features = ["component-model-async"] }
 wasmtime-wasi = "51.0.1"
