@@ -2,6 +2,7 @@
 name = "strata-engine"
 version.workspace = true
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 anyhow.workspace = true

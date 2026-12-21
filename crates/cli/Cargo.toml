@@ -2,6 +2,7 @@
 name = "strata-cli"
 version.workspace = true
 edition = "2024"
+license.workspace = true
 
 [[bin]]
 name = "strata"

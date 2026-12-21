@@ -2,6 +2,7 @@
 name = "strata-planner"
 version.workspace = true
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 strata-core = { path = "../core" }
