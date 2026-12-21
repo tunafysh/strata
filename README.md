@@ -31,14 +31,17 @@ There are several ways to install Strata.
 ### Linux / macOS
 
 ```bash
-curl -fsSL https://strata.tunafysh.dev/install.sh | sh
+curl -fsSL https://strata.tunafysh.dev/install | bash
 ```
 
 ### Windows
 
 ```powershell
-irm https://strata.tunafysh.dev/install.ps1 | iex
+irm https://strata.tunafysh.dev/install | iex
 ```
+
+>[!NOTE]
+>The url is an endpoint so it automatically detects if its client is powershell or curl and outputs their respective script. You can take a look at the scripts, they're here if you're privacy conscious but dw, i have no intention of targeting you. I would have had bigger fish to catch anyway :D
 
 ### Cargo
 
