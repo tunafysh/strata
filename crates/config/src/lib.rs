@@ -23,6 +23,8 @@ use strata_core::{
     schema::{AttributeType, ProviderSchema, ResourceSchema},
 };
 
+mod utils;
+
 /// Severity level attached to a [`ValidationDiagnostic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticSeverity {
@@ -267,6 +269,79 @@ fn record_or_return_error(
     }
 }
 
+fn find_provider_for_data_source<'a>(
+    providers: &'a BTreeMap<String, ProviderSchema>,
+    ty: &str,
+) -> anyhow::Result<&'a ProviderSchema> {
+    let matches: Vec<_> = providers
+        .iter()
+        .filter(|(_, p)| p.data_source_schemas.contains_key(ty))
+        .collect();
+    match matches.as_slice() {
+        [] => bail!("No installed provider supports data source type `{ty}`."),
+        [(_, p)] => Ok(*p),
+        _ => bail!("Data source type `{ty}` is ambiguous."),
+    }
+}
+
+fn find_provider_for_resource<'a>(
+    providers: &'a BTreeMap<String, ProviderSchema>,
+    ty: &str,
+) -> anyhow::Result<&'a ProviderSchema> {
+    let matches: Vec<_> = providers
+        .iter()
+        .filter(|(_, provider)| provider.resource_schemas.contains_key(ty))
+        .collect();
+    match matches.as_slice() {
+        [] => bail!("No installed provider supports resource type `{ty}`."),
+        [(_, provider)] => Ok(*provider),
+        _ => {
+            let provider_names = matches
+                .iter()
+                .map(|(provider_name, _)| provider_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "Resource type `{ty}` is ambiguous; supported by multiple providers: {provider_names}."
+            );
+        }
+    }
+}
+
+fn find_provider_by_name(
+    providers: &BTreeMap<String, ProviderSchema>,
+    name: &str,
+) -> anyhow::Result<String> {
+    let matches: Vec<_> = providers
+        .iter()
+        .filter(|(key, _)| {
+            key.as_str() == name
+                || key
+                    .split('@')
+                    .next()
+                    .unwrap_or(key)
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(key)
+                    == name
+        })
+        .collect();
+
+    match matches.as_slice() {
+        [] => bail!("No installed provider named `{name}`."),
+        [(provider_name, _)] => Ok((*provider_name).clone()),
+        _ => {
+            let names = matches
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            bail!("Provider name `{name}` is ambiguous: {names}.");
+        }
+    }
+}
+
 #[starlark_module]
 fn strata_globals(builder: &mut GlobalsBuilder) {
     fn data_source<'v>(
@@ -278,38 +353,17 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
     ) -> anyhow::Result<NoneType> {
         let context = provider_context(eval)?;
         let result = (|| -> anyhow::Result<()> {
-            let matches: Vec<_> = context
-                .providers
-                .iter()
-                .filter(|(_, p)| p.data_source_schemas.contains_key(&ty))
-                .collect();
-            let provider = match matches.as_slice() {
-                [] => bail!("No installed provider supports data source type `{ty}`."),
-                [(_, p)] => *p,
-                _ => bail!("Data source type `{ty}` is ambiguous."),
-            };
+            let provider = find_provider_for_data_source(context.providers, &ty)?;
             let (attributes, sensitive_attributes) =
                 validate_config(config, &provider.data_source_schemas[&ty], eval.heap())?;
-            let dependencies = if depends_on.is_none() {
-                Vec::new()
-            } else {
-                ListRef::from_value(depends_on)
-                    .ok_or_else(|| {
-                        anyhow!("`depends_on` must be a list of data source addresses.")
-                    })?
-                    .iter()
-                    .map(|v| {
-                        v.unpack_str()
-                            .map(|s| ResourceId(s.to_owned()))
-                            .ok_or_else(|| anyhow!("`depends_on` entries must be addresses."))
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?
-            };
+            let dependencies = utils::parse_dependencies(depends_on)?;
             let address = format!("{ty}.{name}");
             let definition = ResourceDefinition {
                 address: ResourceId(address.clone()),
                 resource_type: ResourceType(ty),
                 attributes,
+                create_before_destroy: false,
+                recreate: false, // data sources dont need to be recreated imo... might change in the future.
                 depends_on: dependencies,
                 sensitive_attributes,
             };
@@ -329,40 +383,13 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
     fn provider<'v>(
         #[starlark(require = pos)] name: String,
         #[starlark(require = pos)] config: DictRef<'v>,
+
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<NoneType> {
         let context = provider_context(eval)?;
         let result = (|| -> anyhow::Result<()> {
             // Resolve the provider by exact key or short name.
-            let matches: Vec<_> = context
-                .providers
-                .iter()
-                .filter(|(key, _)| {
-                    key.as_str() == name
-                        || key
-                            .split('@')
-                            .next()
-                            .unwrap_or(key)
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or(key)
-                            == name
-                })
-                .collect();
-
-            let provider_name = match matches.as_slice() {
-                [] => bail!("No installed provider named `{name}`."),
-                [(provider_name, _)] => (*provider_name).clone(),
-                _ => {
-                    let names = matches
-                        .iter()
-                        .map(|(key, _)| key.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-
-                    bail!("Provider name `{name}` is ambiguous: {names}.");
-                }
-            };
+            let provider_name = find_provider_by_name(context.providers, &name)?;
 
             // Convert the Starlark dictionary into a JSON object.
             let mut values = serde_json::Map::new();
@@ -408,30 +435,14 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] name: String,
         #[starlark(require = pos)] config: DictRef<'v>,
         #[starlark(default = NoneType)] depends_on: Value<'v>,
+        #[starlark(default = false)] create_before_destroy: bool,
+        #[starlark(default = false)] recreate: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<NoneType> {
         let context = provider_context(eval)?;
 
         let result = (|| -> anyhow::Result<()> {
-            let matches: Vec<_> = context
-                .providers
-                .iter()
-                .filter(|(_, provider)| provider.resource_schemas.contains_key(&ty))
-                .collect();
-            let provider = match matches.as_slice() {
-                [] => bail!("No installed provider supports resource type `{ty}`."),
-                [(_, provider)] => *provider,
-                _ => {
-                    let provider_names = matches
-                        .iter()
-                        .map(|(provider_name, _)| provider_name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    bail!(
-                        "Resource type `{ty}` is ambiguous; supported by multiple providers: {provider_names}."
-                    );
-                }
-            };
+            let provider = find_provider_for_resource(context.providers, &ty)?;
             let schema = &provider.resource_schemas[&ty];
             let (attributes, sensitive_attributes) = if context.collect_only {
                 (ResourceAttributes::new(), BTreeSet::new())
@@ -473,6 +484,8 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
                 address: ResourceId(address.clone()),
                 resource_type: ResourceType(ty),
                 attributes,
+                create_before_destroy,
+                recreate,
                 depends_on,
                 sensitive_attributes,
             };
@@ -911,12 +924,17 @@ impl StarlarkEngine {
     pub fn data_source_definitions(&self) -> Vec<ResourceDefinition> {
         self.data_sources.borrow().values().cloned().collect()
     }
+
+    /// Collects data-source declarations without requiring resolved results.
+    #[tracing::instrument(level = "debug", skip(self))]
     pub fn collect_data_sources(&self) -> Result<()> {
         self.known_data_sources.borrow_mut().clear();
         self.collect_only.set(true);
-        let result = self.parse();
+
+        let result = self.parse().map(|_| ());
+
         self.collect_only.set(false);
-        result.map(|_| ())
+        result
     }
     pub fn set_data_source_results(&self, results: BTreeMap<String, serde_json::Value>) {
         *self.data_source_results.borrow_mut() = results;
@@ -1090,6 +1108,7 @@ impl StarlarkEngine {
         overrides: Option<&BTreeMap<PathBuf, String>>,
     ) -> Result<FrozenModule> {
         if let Some(module) = cache.get(path) {
+            tracing::trace!(module = %display_module_path(root, path), "Starlark module cache hit");
             return Ok(module.clone());
         }
 
@@ -1099,7 +1118,9 @@ impl StarlarkEngine {
                 .map(|path| display_module_path(root, path))
                 .collect::<Vec<_>>();
             cycle.push(display_module_path(root, path));
-            bail!("cyclic Starlark module load: {}", cycle.join(" -> "));
+            let cycle_display = cycle.join(" -> ");
+            tracing::warn!(cycle = %cycle_display, "Detected cyclic Starlark module load");
+            bail!("cyclic Starlark module load: {cycle_display}");
         }
 
         active.push(path.to_path_buf());
@@ -1609,6 +1630,7 @@ ami_id = data["aws_ami"]["ubuntu"]["id"]
             definitions[0].resource_type,
             ResourceType("bucket".to_owned())
         );
+        assert!(!definitions[0].create_before_destroy);
         assert_eq!(
             definitions[0].attributes,
             serde_json::json!({
@@ -1620,6 +1642,51 @@ ami_id = data["aws_ami"]["ubuntu"]["id"]
             .unwrap()
             .clone()
         );
+    }
+
+    #[test]
+    fn resource_create_before_destroy_is_optional_boolean() {
+        let providers = BTreeMap::from([(
+            "storage".to_owned(),
+            provider_schema("bucket", serde_json::json!({"name": {"type": "string"}})),
+        )]);
+        let definitions = evaluate_resource(
+            r#"resource("bucket", "demo", {"name": "demo"}, create_before_destroy = True)"#,
+            providers.clone(),
+        )
+        .unwrap();
+        assert!(definitions[0].create_before_destroy);
+
+        let false_definitions = evaluate_resource(
+            r#"resource("bucket", "demo", {"name": "demo"}, create_before_destroy = False)"#,
+            providers.clone(),
+        )
+        .unwrap();
+        assert!(!false_definitions[0].create_before_destroy);
+
+        let error = evaluate_resource(
+            r#"resource("bucket", "demo", {"name": "demo"}, create_before_destroy = "yes")"#,
+            providers.clone(),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("create_before_destroy"));
+
+        let unsupported_kwarg = evaluate_resource(
+            r#"resource("bucket", "demo", {"name": "demo"}, prevent_destroy = True)"#,
+            providers.clone(),
+        )
+        .unwrap_err();
+        assert!(format!("{unsupported_kwarg:#}").contains("prevent_destroy"));
+
+        let project = TestProject::new();
+        project.write(
+            "main.strata",
+            r#"resource("bucket", "demo", {"name": "demo"}, create_before_destroy = 1)"#,
+        );
+        let engine = StarlarkEngine::with_root_and_providers(&project.0, providers);
+        let diagnostics = engine.analyze_file("main.strata", None);
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].message.contains("create_before_destroy"));
     }
 
     #[test]

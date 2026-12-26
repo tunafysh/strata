@@ -103,6 +103,17 @@ resource("local_file", "config", {
 })
 ```
 
+Resources default to destroy-before-create when a provider requires replacement. Set `create_before_destroy = True` to create the replacement first:
+
+```python
+resource("azurerm_linux_virtual_machine", "web", {
+    "name": "web-server",
+    "size": "Standard_B1s"
+}, create_before_destroy = True)
+```
+
+This option affects replacement ordering only; existing resource declarations continue to default to `False`.
+
 ### Data Sources
 
 Strata supports data sources for reading existing infrastructure or external data without managing it as a resource.
@@ -185,6 +196,23 @@ strata providers
 
 Provider registries are configurable, and installed providers are maintained within the project environment.
 
+Install Strata and Terraform providers with the same command. Strata resolves the provider runtime from the configured registry metadata:
+
+```bash
+strata providers install hashicorp/local
+strata providers install hashicorp/azurerm
+strata providers delete hashicorp/local
+```
+
+State commands inspect or edit Strata's local state. `state rm` only forgets the address and does not destroy the remote resource. Data sources are evaluated during planning and are not stored as managed state resources.
+
+```bash
+strata state list
+strata state show local_file.example
+strata state pull
+strata state rm local_file.example
+```
+
 For more information about developing providers, see the [documentation](https://strata.tunafysh.dev).
 
 ## CLI reference
@@ -195,8 +223,12 @@ For more information about developing providers, see the [documentation](https:/
 | `strata plan` | Preview infrastructure changes |
 | `strata apply` | Apply infrastructure changes |
 | `strata destroy` | Destroy managed infrastructure |
-| `strata providers` | Manage providers |
-| `strata state` | Inspect project state |
+| `strata providers` | List installed providers (`install` / `delete` manage installations) |
+| `strata state` | Display state subcommands and usage |
+| `strata state list` | List managed resources |
+| `strata state show <address>` | Inspect one state record |
+| `strata state rm <address>` | Remove a state record without destroying infrastructure |
+| `strata state pull` | Print serialized state JSON |
 
 For the complete list of commands and options:
 

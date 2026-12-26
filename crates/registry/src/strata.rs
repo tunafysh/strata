@@ -4,11 +4,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::from_str;
-use sha2::{Digest, Sha256};
 use strata_core::DownloadProgress;
 use url::Url;
 
-use crate::{download_bytes, ensure_trailing_slash};
+use crate::{download_bytes, ensure_trailing_slash, select_version, verify_sha256};
 
 /// Metadata from a Strata registry's `provider.json` listing available versions.
 #[derive(Debug, Serialize, Deserialize)]
@@ -79,6 +78,7 @@ impl StrataRegistryClient {
         self.base_url.to_string()
     }
 
+    #[tracing::instrument(level = "trace", skip(self), fields(url = %url))]
     async fn get_text(&self, url: Url) -> Result<String> {
         self.client
             .get(url.clone())
@@ -167,27 +167,12 @@ impl StrataRegistryClient {
         version: Option<&str>,
         tx: tokio::sync::mpsc::Sender<DownloadProgress>,
     ) -> Result<DownloadedProvider> {
-        let selected_version = match version {
-            Some(version) => {
-                if !provider.versions.contains_key(version) {
-                    bail!("Provider version `{version}` not found");
-                }
-
-                version.to_owned()
-            }
-
-            None => provider
-                .versions
-                .keys()
-                .filter_map(|version| {
-                    semver::Version::parse(version)
-                        .ok()
-                        .map(|parsed| (parsed, version))
-                })
-                .max_by(|a, b| a.0.cmp(&b.0))
-                .map(|(_, version)| version.clone())
-                .ok_or_else(|| anyhow!("No valid semantic versions available"))?,
-        };
+        let selected_version = select_version(
+            version,
+            provider.versions.keys().map(String::as_str),
+            |version| format!("Provider version `{version}` not found"),
+            "No valid semantic versions available",
+        )?;
 
         let version_info = provider
             .versions
@@ -208,14 +193,7 @@ impl StrataRegistryClient {
 
         let binary = download_bytes(&self.client, binary_url, &tx, "provider binary").await?;
 
-        let expected_checksum = version_info
-            .checksum
-            .strip_prefix("sha256:")
-            .unwrap_or(&version_info.checksum);
-
-        let actual_checksum = format!("{:x}", Sha256::digest(&binary));
-
-        if !actual_checksum.eq_ignore_ascii_case(expected_checksum) {
+        if !verify_sha256(&binary, &version_info.checksum) {
             bail!(
                 "Checksum verification failed for provider `{}/{}` version `{}`",
                 provider.namespace,

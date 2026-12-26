@@ -35,6 +35,11 @@ pub(super) fn load(engine: &Engine, wasm_path: &Path) -> Result<Component> {
     load_with_auth_key_path(engine, wasm_path, &auth_key_path)
 }
 
+#[tracing::instrument(
+    level = "debug",
+    skip(engine, wasm_path, auth_key_path),
+    fields(wasm_path = %wasm_path.display())
+)]
 fn load_with_auth_key_path(
     engine: &Engine,
     wasm_path: &Path,
@@ -85,6 +90,11 @@ fn load_with_auth_key_path(
     }
 }
 
+#[tracing::instrument(
+    level = "debug",
+    skip(engine, wasm_path, wasm, cache_path, key, auth_key),
+    fields(wasm_path = %wasm_path.display())
+)]
 fn compile_and_cache(
     engine: &Engine,
     wasm_path: &Path,
@@ -106,6 +116,11 @@ fn compile_and_cache(
     )?;
 
     write_cache_atomically(cache_path, key, &artifact, auth_key)?;
+    tracing::debug!(
+        wasm_path = %wasm_path.display(),
+        artifact_bytes = artifact.len(),
+        "Persisted compiled provider component to cache"
+    );
     Ok(component)
 }
 
@@ -342,6 +357,7 @@ fn load_or_create_auth_key(path: &Path) -> Result<[u8; AUTH_KEY_SIZE]> {
             path.display()
         )
     })?;
+    tracing::debug!(path = %path.display(), "Generated provider cache authentication key");
     Ok(key)
 }
 

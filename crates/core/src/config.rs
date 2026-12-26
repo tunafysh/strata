@@ -23,14 +23,8 @@ impl Default for StrataConfiguration {
             "https://raw.githubusercontent.com/tunafysh/strata_registry/main".to_owned(),
         );
 
-        terraform_registries.insert(
-            "opentofu".to_owned(),
-            "registry.opentofu.org".to_owned(),
-        );
-        terraform_registries.insert(
-            "terraform".to_owned(),
-            "registry.terraform.io".to_owned(),
-        );
+        terraform_registries.insert("opentofu".to_owned(), "registry.opentofu.org".to_owned());
+        terraform_registries.insert("terraform".to_owned(), "registry.terraform.io".to_owned());
 
         Self {
             strata_registries,

@@ -6,14 +6,13 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use url::Url;
 use zip::ZipArchive;
 
 use strata_core::{DownloadProgress, manifest::ProviderAddress};
 
-use crate::{download_bytes, ensure_trailing_slash};
+use crate::{download_bytes, ensure_trailing_slash, select_version, verify_sha256};
 
 /// Installed Terraform provider binary metadata persisted under `.strata/terraform-providers/`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,11 +86,14 @@ impl TerraformRegistryClient {
     /// Resolves the `providers.v1` service base URL from `https://<registry>/.well-known/terraform.json`.
     #[tracing::instrument(level = "debug", skip(self), fields(registry = %address.registry))]
     pub async fn discover(&self, address: &ProviderAddress) -> Result<Url> {
-        let discovery_url = Url::parse(&format!(
-            "https://{}/.well-known/terraform.json",
-            address.registry
-        ))
-        .with_context(|| format!("invalid Terraform registry host `{}`", address.registry))?;
+        let registry = address.registry.trim_end_matches('/');
+        let discovery_url =
+            if registry.starts_with("http://") || registry.starts_with("https://") {
+                Url::parse(&format!("{registry}/.well-known/terraform.json"))
+            } else {
+                Url::parse(&format!("https://{registry}/.well-known/terraform.json"))
+            }
+            .with_context(|| format!("invalid Terraform registry host `{}`", address.registry))?;
 
         let response = self
             .client
@@ -241,52 +243,54 @@ impl TerraformRegistryClient {
         let versions = self.fetch_versions(address).await?;
 
         // Select requested version or latest semantic version.
-        let selected_version = match version {
-            Some(version) => {
-                if !versions
-                    .versions
-                    .iter()
-                    .any(|entry| entry.version == version)
-                {
-                    bail!("Provider version `{version}` is unavailable");
-                }
+        let selected_version =
+            select_supported_version(&versions, version, address, os, arch, platform)?;
 
-                version.to_owned()
-            }
+        let archive = self
+            .download_and_verify_package(address, &selected_version, os, arch, &tx)
+            .await?;
 
-            None => versions
-                .versions
-                .iter()
-                .filter_map(|entry| {
-                    semver::Version::parse(&entry.version)
-                        .ok()
-                        .map(|parsed| (parsed, entry.version.clone()))
-                })
-                .max_by(|a, b| a.0.cmp(&b.0))
-                .map(|(_, version)| version)
-                .context("No valid provider versions found")?,
+        // Extract only the provider executable.
+        let executable_bytes = extract_executable(&archive, &address.name)?;
+
+        let installation_dir = project_root
+            .join(".strata")
+            .join("terraform-providers")
+            .join(&address.author)
+            .join(&address.name);
+        let manifest_executable_path = PathBuf::from("provider");
+        let installation = TerraformProviderInstallation {
+            address: address.clone(),
+            version: selected_version,
+            platform: platform.to_owned(),
+            executable: manifest_executable_path,
         };
+        let manifest =
+            toml::to_string(&installation).context("failed to serialize provider manifest")?;
 
-        // Check whether the selected version advertises this platform.
-        if let Some(entry) = versions
-            .versions
-            .iter()
-            .find(|entry| entry.version == selected_version)
-            && !entry.platforms.is_empty()
-            && !entry
-                .platforms
-                .iter()
-                .any(|platform| platform.os == os && platform.arch == arch)
-        {
-            bail!(
-                "Provider `{address}` version `{selected_version}` \
-                 does not support `{platform}`"
-            );
-        }
+        stage_and_activate_provider_dir(&installation_dir, address, &executable_bytes, &manifest)
+            .await?;
 
+        tracing::info!(
+            provider = %installation.address,
+            version = %installation.version,
+            platform = %installation.platform,
+            "Installed Terraform provider"
+        );
+        Ok(installation)
+    }
+
+    async fn download_and_verify_package(
+        &self,
+        address: &ProviderAddress,
+        selected_version: &str,
+        os: &str,
+        arch: &str,
+        tx: &mpsc::Sender<DownloadProgress>,
+    ) -> Result<Vec<u8>> {
         // Fetch package information.
         let package = self
-            .fetch_package(address, &selected_version, os, arch)
+            .fetch_package(address, selected_version, os, arch)
             .await?;
 
         // Download the archive.
@@ -301,97 +305,152 @@ impl TerraformRegistryClient {
                 })?,
         };
 
-        let archive = download_bytes(&self.client, download_url, &tx, "provider archive").await?;
+        let archive = download_bytes(&self.client, download_url, tx, "provider archive").await?;
 
         // Verify SHA-256.
-        let actual_checksum = format!("{:x}", Sha256::digest(&archive));
-
-        if !actual_checksum.eq_ignore_ascii_case(&package.shasum) {
+        if !verify_sha256(&archive, &package.shasum) {
             bail!(
                 "Checksum verification failed for `{address}` \
                  version `{selected_version}`"
             );
         }
 
-        // Extract only the provider executable.
-        let executable_bytes = extract_executable(&archive, &address.name)?;
+        Ok(archive)
+    }
+}
 
-        let installation_dir = project_root
-            .join(".strata")
-            .join("terraform-providers")
-            .join(&address.name);
+fn select_supported_version(
+    versions: &TerraformProviderVersions,
+    version: Option<&str>,
+    address: &ProviderAddress,
+    os: &str,
+    arch: &str,
+    platform: &str,
+) -> Result<String> {
+    let selected_version = select_version(
+        version,
+        versions.versions.iter().map(|entry| entry.version.as_str()),
+        |version| format!("Provider version `{version}` is unavailable"),
+        "No valid provider versions found",
+    )?;
 
-        tokio::fs::create_dir_all(&installation_dir)
+    // Check whether the selected version advertises this platform.
+    if let Some(entry) = versions
+        .versions
+        .iter()
+        .find(|entry| entry.version == selected_version)
+        && !entry.platforms.is_empty()
+        && !entry
+            .platforms
+            .iter()
+            .any(|platform| platform.os == os && platform.arch == arch)
+    {
+        bail!(
+            "Provider `{address}` version `{selected_version}` \
+             does not support `{platform}`"
+        );
+    }
+
+    Ok(selected_version)
+}
+
+async fn stage_and_activate_provider_dir(
+    installation_dir: &Path,
+    address: &ProviderAddress,
+    executable_bytes: &[u8],
+    manifest: &str,
+) -> Result<()> {
+    let parent = installation_dir
+        .parent()
+        .context("provider path has no parent")?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .with_context(|| format!("failed to create provider directory `{}`", parent.display()))?;
+    let staging = parent.join(format!(
+        ".provider-stage-{}-{}",
+        std::process::id(),
+        address.name
+    ));
+    if staging.exists() {
+        bail!(
+            "provider staging path already exists: `{}`",
+            staging.display()
+        );
+    }
+    tokio::fs::create_dir(&staging).await?;
+
+    let executable = staging.join("provider");
+    tokio::fs::write(&executable, executable_bytes)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to write provider executable `{}`",
+                executable.display()
+            )
+        })?;
+
+    // Make the executable runnable on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut permissions = tokio::fs::metadata(&executable)
+            .await
+            .with_context(|| format!("failed to inspect `{}`", executable.display()))?
+            .permissions();
+
+        permissions.set_mode(0o755);
+
+        tokio::fs::set_permissions(&executable, permissions)
             .await
             .with_context(|| {
                 format!(
-                    "failed to create provider directory `{}`",
-                    installation_dir.display()
-                )
-            })?;
-
-        let executable = PathBuf::from("provider");
-
-        tokio::fs::write(&executable, executable_bytes)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to write provider executable `{}`",
+                    "failed to set executable permissions on `{}`",
                     executable.display()
                 )
             })?;
-
-        // Make the executable runnable on Unix.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mut permissions = tokio::fs::metadata(&executable)
-                .await
-                .with_context(|| format!("failed to inspect `{}`", executable.display()))?
-                .permissions();
-
-            permissions.set_mode(0o755);
-
-            tokio::fs::set_permissions(&executable, permissions)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to set executable permissions on `{}`",
-                        executable.display()
-                    )
-                })?;
-        }
-
-        let installation = TerraformProviderInstallation {
-            address: address.clone(),
-            version: selected_version,
-            platform: platform.to_owned(),
-            executable,
-        };
-
-        // Persist installation metadata.
-        let manifest =
-            toml::to_string(&installation).context("failed to serialize provider manifest")?;
-
-        let manifest_path = installation_dir.join("manifest.toml");
-        tokio::fs::write(&manifest_path, manifest)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to write provider manifest `{}`",
-                    manifest_path.display()
-                )
-            })?;
-
-        tracing::info!(
-            provider = %installation.address,
-            version = %installation.version,
-            platform = %installation.platform,
-            "Installed Terraform provider"
-        );
-        Ok(installation)
     }
+
+    // Persist installation metadata.
+    let manifest_path = staging.join("manifest.toml");
+    tokio::fs::write(&manifest_path, manifest)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to write provider manifest `{}`",
+                manifest_path.display()
+            )
+        })?;
+
+    let backup = parent.join(format!(
+        ".provider-backup-{}-{}",
+        std::process::id(),
+        address.name
+    ));
+    let had_existing = installation_dir.exists();
+    if had_existing {
+        tokio::fs::rename(installation_dir, &backup)
+            .await
+            .with_context(|| format!("failed to stage existing provider `{address}` for update"))?;
+    }
+    if let Err(error) = tokio::fs::rename(&staging, installation_dir).await {
+        if had_existing {
+            let _ = tokio::fs::rename(&backup, installation_dir).await;
+        }
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+        return Err(error)
+            .with_context(|| format!("failed to activate Terraform provider `{address}`"));
+    }
+    if had_existing {
+        tokio::fs::remove_dir_all(&backup).await.with_context(|| {
+            format!(
+                "provider `{address}` installed, but old installation cleanup failed at `{}`",
+                backup.display()
+            )
+        })?;
+    }
+
+    Ok(())
 }
 
 impl Default for TerraformRegistryClient {
@@ -453,8 +512,14 @@ fn extract_executable(archive: &[u8], provider_name: &str) -> Result<Vec<u8>> {
             continue;
         }
 
+        let entry_name = filename.to_owned();
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
+        tracing::debug!(
+            entry = %entry_name,
+            bytes = bytes.len(),
+            "Extracted Terraform provider executable from archive"
+        );
 
         return Ok(bytes);
     }

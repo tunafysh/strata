@@ -118,10 +118,10 @@ impl Strata {
     pub async fn validate(&self) -> Result<String, ErrorData> {
         let mut engine = self.engine.lock().await;
 
-        let resources = engine
-            .parse_configuration()
-            .await
-            .map_err(|e| ErrorData::internal_error(format!("{e:#}"), None))?;
+        let resources = engine.parse_configuration().await.map_err(|e| {
+            tracing::warn!(error = %e, "MCP validate failed");
+            ErrorData::internal_error(format!("{e:#}"), None)
+        })?;
 
         Ok(format!(
             "Configuration is valid. {} resources declared.",
@@ -134,10 +134,10 @@ impl Strata {
     pub async fn plan(&self) -> Result<String, ErrorData> {
         let mut engine = self.engine.lock().await;
 
-        let plan = engine
-            .plan()
-            .await
-            .map_err(|e| ErrorData::internal_error(format!("{e:#}"), None))?;
+        let plan = engine.plan().await.map_err(|e| {
+            tracing::warn!(error = %e, "MCP plan failed");
+            ErrorData::internal_error(format!("{e:#}"), None)
+        })?;
 
         if plan.changes.is_empty() {
             return Ok("No resources to reconcile.".to_owned());
@@ -191,7 +191,10 @@ impl Strata {
         let summary = engine
             .apply_with_progress_and_status(|_| {}, |_| {})
             .await
-            .map_err(|e| ErrorData::internal_error(format!("{e:#}"), None))?;
+            .map_err(|e| {
+                tracing::warn!(error = %e, "MCP apply failed");
+                ErrorData::internal_error(format!("{e:#}"), None)
+            })?;
 
         Ok(format!(
             "Apply complete! {} resources created, {} updated, {} deleted.",
@@ -217,7 +220,10 @@ impl Strata {
         let destroyed = engine
             .destroy_with_progress_and_status(|_| {}, |_| {})
             .await
-            .map_err(|e| ErrorData::internal_error(format!("{e:#}"), None))?;
+            .map_err(|e| {
+                tracing::warn!(error = %e, "MCP destroy failed");
+                ErrorData::internal_error(format!("{e:#}"), None)
+            })?;
 
         Ok(format!(
             "Destroy complete! {destroyed} resources destroyed."
@@ -389,10 +395,13 @@ impl Strata {
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))
             }
 
-            _ => Err(ErrorData::resource_not_found(
-                "Unknown Strata resource",
-                None,
-            )),
+            _ => {
+                tracing::debug!(%uri, "Requested unknown MCP resource URI");
+                Err(ErrorData::resource_not_found(
+                    "Unknown Strata resource",
+                    None,
+                ))
+            }
         }
     }
 }

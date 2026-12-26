@@ -1,3 +1,4 @@
+use std::env;
 use std::ops::{Deref, DerefMut};
 use std::{collections::BTreeSet, path::PathBuf, process::Stdio, time::Duration};
 
@@ -37,8 +38,13 @@ use crate::{
         handshake::{Handshake, MAGIC_COOKIE_KEY, MAGIC_COOKIE_VALUE},
     },
     schema::translate_provider_schema,
-    value::{decode_dynamic, encode_dynamic, hex_decode, hex_encode},
+    value::{decode_dynamic, encode_dynamic, encode_dynamic_msgpack, hex_decode, hex_encode},
 };
+
+pub enum ProtocolVersion {
+    V5,
+    V6,
+}
 
 fn to_v5_dynamic(
     value: crate::protocol::generated::DynamicValue,
@@ -61,6 +67,14 @@ fn from_v5_dynamic(
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const TERRAFORM_STATE_KEY: &str = "terraform";
+const MAX_GRPC_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+const TF_VERSION: &str = "1.13.2";
+
+struct PlannedResourceChange {
+    response: plan_resource_change::Response,
+    prior_state: crate::protocol::generated::DynamicValue,
+    config: crate::protocol::generated::DynamicValue,
+}
 
 /// Running Terraform plugin process connected over gRPC (protocol v5 or v6).
 pub struct TerraformProvider {
@@ -69,6 +83,7 @@ pub struct TerraformProvider {
     channel: Channel,
     protocol_version: u32,
     schema: ProviderSchema,
+    raw_provider_schema: Option<crate::protocol::generated::Schema>,
     raw_resource_schemas: std::collections::HashMap<String, crate::protocol::generated::Schema>,
     metadata: GetMetadataResponse,
     diagnostics: Vec<String>,
@@ -128,69 +143,9 @@ impl TerraformProvider {
         fields(provider = %installation.address, version = %installation.version)
     )]
     pub async fn launch_unconfigured(installation: TerraformProviderInstallation) -> Result<Self> {
-        let mut child = ChildGuard(Some(
-            Command::new(&installation.executable)
-                .env(MAGIC_COOKIE_KEY, MAGIC_COOKIE_VALUE)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .with_context(|| {
-                    format!(
-                        "failed to start Terraform provider `{}` at `{}`",
-                        installation.address,
-                        installation.executable.display()
-                    )
-                })?,
-        ));
-
-        let stderr = child
-            .stderr
-            .take()
-            .context("Terraform provider process did not expose stderr")?;
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            if let Err(error) = io::copy(&mut reader, &mut io::sink()).await {
-                debug!(%error, "failed to drain Terraform provider stderr");
-            }
-        });
-
-        let stdout = child
-            .stdout
-            .take()
-            .context("Terraform provider process did not expose stdout for handshake")?;
-        let mut reader = BufReader::new(stdout);
-        let mut handshake_line = String::new();
-        let read = tokio::time::timeout(STARTUP_TIMEOUT, reader.read_line(&mut handshake_line))
-            .await
-            .with_context(|| {
-                format!(
-                    "Terraform provider `{}` did not complete its handshake within {} seconds",
-                    installation.address,
-                    STARTUP_TIMEOUT.as_secs()
-                )
-            })??;
-        if read == 0 {
-            bail!("Terraform provider exited before writing its handshake");
-        }
-        tokio::spawn(async move {
-            if let Err(error) = io::copy(&mut reader, &mut io::sink()).await {
-                debug!(%error, "failed to drain Terraform provider stdout");
-            }
-        });
-        let handshake = match Handshake::parse(&handshake_line) {
-            Ok(handshake) => handshake,
-            Err(error) => {
-                return Err(error).context("Terraform provider returned an invalid handshake");
-            }
-        };
-        debug!(
-            provider = %installation.address,
-            protocol_version = handshake.protocol_version,
-            transport = %handshake.network,
-            "Completed Terraform plugin handshake"
-        );
+        debug!(checkpoint = "tfp.lifecycle.01.executable_discovered", provider = %installation.address, version = %installation.version, executable = %installation.executable.display(), "Terraform provider lifecycle checkpoint");
+        let (mut child, stdout) = spawn_provider_process(&installation)?;
+        let handshake = read_handshake(stdout, &installation, child.id()).await?;
 
         let channel = tokio::time::timeout(STARTUP_TIMEOUT, connect(&handshake))
             .await
@@ -201,65 +156,14 @@ impl TerraformProvider {
                     installation.address, handshake.network, handshake.address
                 )
             })?;
-        let (metadata_result, schema_result) = tokio::join!(
-            unary_rpc_with_timeout_async::<_, get_metadata::Response>(
-                &channel,
-                handshake.protocol_version,
-                "GetMetadata",
-                "GetMetadata",
-                get_metadata::Request {},
-                STARTUP_TIMEOUT,
-            ),
-            async {
-                if handshake.protocol_version == 5 {
-                    unary_rpc_with_timeout_async::<
-                        _,
-                        crate::protocol::generated_v5::get_provider_schema::Response,
-                    >(
-                        &channel,
-                        handshake.protocol_version,
-                        "GetSchema",
-                        "GetProviderSchema",
-                        crate::protocol::generated_v5::get_provider_schema::Request {},
-                        STARTUP_TIMEOUT,
-                    )
-                    .await
-                    .map(convert_v5_schema_response)
-                    .context("Terraform provider GetSchema RPC failed")
-                } else {
-                    unary_rpc_with_timeout_async::<_, get_provider_schema::Response>(
-                        &channel,
-                        handshake.protocol_version,
-                        "GetSchema",
-                        "GetProviderSchema",
-                        get_provider_schema::Request {},
-                        STARTUP_TIMEOUT,
-                    )
-                    .await
-                    .context("Terraform provider GetProviderSchema RPC failed")
-                }
-            }
-        );
-
-        let metadata = match metadata_result {
-            Ok(metadata) => metadata,
-            Err(error) if is_unimplemented_rpc(&error) => {
-                debug!(
-                    provider = ?installation.address,
-                    "Terraform provider does not implement optional GetMetadata RPC"
-                );
-                get_metadata::Response::default()
-            }
-            Err(error) => return Err(error).context("Terraform provider GetMetadata RPC failed"),
-        };
-        let mut diagnostics = check_diagnostics("GetMetadata", &metadata.diagnostics)?;
-        let schema_response = schema_result?;
-        diagnostics.extend(check_diagnostics(
-            "GetProviderSchema",
-            &schema_response.diagnostics,
-        )?);
+        debug!(checkpoint = "tfp.lifecycle.05.transport_connected", provider = %installation.address, pid = ?child.id(), protocol_version = handshake.protocol_version, "Terraform provider lifecycle checkpoint");
+        let (metadata, schema_response, diagnostics) =
+            fetch_metadata_and_schema(&channel, handshake.protocol_version, &installation.address)
+                .await?;
         let schema = translate_provider_schema(&schema_response)
             .context("failed to translate Terraform provider schema")?;
+        debug!(checkpoint = "tfp.lifecycle.06.schema_loaded", provider = %installation.address, pid = ?child.id(), protocol_version = handshake.protocol_version, operation = "GetProviderSchema", "Terraform provider lifecycle checkpoint");
+        let raw_provider_schema = schema_response.provider.clone();
         let raw_resource_schemas = schema_response.resource_schemas;
         Ok(Self {
             installation,
@@ -267,6 +171,7 @@ impl TerraformProvider {
             channel,
             protocol_version: handshake.protocol_version,
             schema,
+            raw_provider_schema,
             raw_resource_schemas,
             metadata,
             diagnostics,
@@ -288,7 +193,8 @@ impl TerraformProvider {
         fields(provider = %self.installation.address, protocol_version = self.protocol_version)
     )]
     pub async fn configure_async(&mut self, provider_config: &Value) -> Result<()> {
-        let request = build_configure_request(provider_config)?;
+        debug!(checkpoint = "tfp.lifecycle.07.configure_started", provider = %self.installation.address, version = %self.installation.version, executable = %self.installation.executable.display(), pid = ?self.child.as_ref().and_then(Child::id), protocol_version = self.protocol_version, operation = "ConfigureProvider", "Terraform provider lifecycle checkpoint");
+        let request = build_configure_request(provider_config, self.raw_provider_schema.as_ref())?;
         let configured = unary_rpc_with_timeout_async::<_, configure_provider::Response>(
             &self.channel,
             self.protocol_version,
@@ -299,6 +205,7 @@ impl TerraformProvider {
         )
         .await
         .context("Terraform provider ConfigureProvider RPC failed")?;
+        debug!(checkpoint = "tfp.lifecycle.08.configure_response", provider = %self.installation.address, pid = ?self.child.as_ref().and_then(Child::id), protocol_version = self.protocol_version, operation = "ConfigureProvider", diagnostic_count = configured.diagnostics.len(), "Terraform provider lifecycle checkpoint");
         self.record_configure_response(&configured)
     }
 
@@ -306,6 +213,19 @@ impl TerraformProvider {
         &mut self,
         configured: &configure_provider::Response,
     ) -> Result<()> {
+        for diagnostic in &configured.diagnostics {
+            let severity =
+                crate::protocol::generated::diagnostic::Severity::try_from(diagnostic.severity)
+                    .unwrap_or(crate::protocol::generated::diagnostic::Severity::Invalid);
+            let attribute = diagnostic.attribute.as_ref().map(format_attribute_path);
+            debug!(
+                rpc = "ConfigureProvider",
+                severity = ?severity,
+                has_detail = !diagnostic.detail.is_empty(),
+                attribute_path = ?attribute,
+                "Terraform provider diagnostic (message redacted)"
+            );
+        }
         self.diagnostics.extend(check_diagnostics(
             "ConfigureProvider",
             &configured.diagnostics,
@@ -346,36 +266,47 @@ impl TerraformProvider {
     ) -> Result<OperationOutput> {
         match (operation, input) {
             (ResourceOperation::Create, OperationInput::Create { definition }) => {
+                let planned = self.plan_change(None, &definition, false).await?;
+
                 let state = self
-                    .plan_and_apply(None, &definition, false)
+                    .apply_change(&definition, planned, false)
                     .await?
                     .context("Terraform provider returned no state after resource creation")?;
+
                 Ok(OperationOutput::Create(state))
             }
             (ResourceOperation::Update, OperationInput::Update { current, desired }) => {
+                let planned = self.plan_change(Some(&current), &desired, false).await?;
+
+                if !planned.response.requires_replace.is_empty() {
+                    bail!(
+                        "Terraform provider requires replacement of resource `{}`",
+                        desired.address.0
+                    );
+                }
+
                 let state = self
-                    .plan_and_apply(Some(&current), &desired, false)
+                    .apply_change(&desired, planned, false)
                     .await?
                     .context("Terraform provider returned no state after resource update")?;
+
                 Ok(OperationOutput::Update(state))
             }
             (ResourceOperation::Delete, OperationInput::Delete { state }) => {
-                let resulting_state = self
-                    .plan_and_apply(
-                        Some(&state),
-                        &ResourceDefinition {
-                            address: state.address.clone(),
-                            resource_type: state.resource_type.clone(),
-                            attributes: ResourceAttributes::new(),
-                            depends_on: Vec::new(),
-                            sensitive_attributes: state.sensitive_attributes.clone(),
-                        },
-                        true,
-                    )
-                    .await?;
-                if resulting_state.is_some() {
-                    bail!("Terraform provider returned non-null state after resource deletion");
-                }
+                let definition = ResourceDefinition {
+                    address: state.address.clone(),
+                    resource_type: state.resource_type.clone(),
+                    attributes: ResourceAttributes::new(),
+                    create_before_destroy: false,
+                    recreate: false,
+                    depends_on: Vec::new(),
+                    sensitive_attributes: state.sensitive_attributes.clone(),
+                };
+
+                let planned = self.plan_change(Some(&state), &definition, true).await?;
+
+                self.apply_change(&definition, planned, true).await?;
+
                 Ok(OperationOutput::Delete)
             }
             (ResourceOperation::Read, _) => {
@@ -402,11 +333,37 @@ impl TerraformProvider {
         current: &ResourceState,
         desired: &ResourceDefinition,
     ) -> Result<bool> {
-        let (planned, _, _) = self.plan_change(Some(current), desired, false).await?;
-        if planned.deferred.is_some() {
+        Ok(!self
+            .replacement_attributes(current, desired)
+            .await?
+            .is_empty())
+    }
+
+    /// Returns Terraform's exact replacement attribute paths from `PlanResourceChange`.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, current, desired),
+        fields(
+            provider = %self.installation.address,
+            resource_id = %desired.address.0,
+            resource_type = %desired.resource_type.0
+        )
+    )]
+    pub async fn replacement_attributes(
+        &mut self,
+        current: &ResourceState,
+        desired: &ResourceDefinition,
+    ) -> Result<Vec<String>> {
+        let planned = self.plan_change(Some(current), desired, false).await?;
+        if planned.response.deferred.is_some() {
             bail!("Terraform provider deferred PlanResourceChange, which Strata cannot handle");
         }
-        Ok(!planned.requires_replace.is_empty())
+        Ok(planned
+            .response
+            .requires_replace
+            .iter()
+            .map(format_attribute_path)
+            .collect())
     }
 
     /// Refreshes live state for `current` via `ReadResource`, upgrading prior schema versions if needed.
@@ -470,7 +427,38 @@ impl TerraformProvider {
         &mut self,
         definition: &ResourceDefinition,
     ) -> Result<ResourceState> {
-        let (state, diagnostics) = if self.protocol_version == 5 {
+        let (state, diagnostics) = self.read_data_source_raw(definition).await?;
+        self.diagnostics
+            .extend(check_diagnostics("ReadDataSource", &diagnostics)?);
+        let state = state
+            .as_ref()
+            .context("Terraform provider ReadDataSource returned no state")?;
+        let attributes =
+            decode_dynamic(state).context("failed to decode Terraform ReadDataSource state")?;
+        let attributes = attributes
+            .as_object()
+            .cloned()
+            .context("Terraform ReadDataSource returned a non-object state")?;
+        Ok(ResourceState {
+            address: definition.address.clone(),
+            resource_type: definition.resource_type.clone(),
+            attributes,
+            create_before_destroy: definition.create_before_destroy,
+            provider: Some(self.installation.address.to_string()),
+            depends_on: definition.depends_on.clone(),
+            sensitive_attributes: definition.sensitive_attributes.clone(),
+            provider_metadata: Default::default(),
+        })
+    }
+
+    async fn read_data_source_raw(
+        &self,
+        definition: &ResourceDefinition,
+    ) -> Result<(
+        Option<crate::protocol::generated::DynamicValue>,
+        Vec<crate::protocol::generated::Diagnostic>,
+    )> {
+        if self.protocol_version == 5 {
             use crate::protocol::generated_v5 as v5;
             let response = unary_rpc_async::<_, v5::read_data_source::Response>(
                 &self.channel,
@@ -498,7 +486,7 @@ impl TerraformProvider {
                     attribute: None,
                 })
                 .collect::<Vec<_>>();
-            (response.state.map(from_v5_dynamic), diagnostics)
+            Ok((response.state.map(from_v5_dynamic), diagnostics))
         } else {
             let response = unary_rpc_async::<_, read_data_source::Response>(
                 &self.channel,
@@ -519,27 +507,8 @@ impl TerraformProvider {
             if response.deferred.is_some() {
                 bail!("Terraform provider deferred ReadDataSource, which Strata cannot handle");
             }
-            (response.state, response.diagnostics)
-        };
-        self.diagnostics
-            .extend(check_diagnostics("ReadDataSource", &diagnostics)?);
-        let state = state
-            .as_ref()
-            .context("Terraform provider ReadDataSource returned no state")?;
-        let attributes =
-            decode_dynamic(state).context("failed to decode Terraform ReadDataSource state")?;
-        let attributes = attributes
-            .as_object()
-            .cloned()
-            .context("Terraform ReadDataSource returned a non-object state")?;
-        Ok(ResourceState {
-            address: definition.address.clone(),
-            resource_type: definition.resource_type.clone(),
-            attributes,
-            depends_on: definition.depends_on.clone(),
-            sensitive_attributes: definition.sensitive_attributes.clone(),
-            provider_metadata: Default::default(),
-        })
+            Ok((response.state, response.diagnostics))
+        }
     }
 
     /// Imports an existing resource by provider-specific `id` via `ImportResourceState`.
@@ -657,106 +626,51 @@ impl TerraformProvider {
         Ok(())
     }
 
-    async fn plan_and_apply(
-        &mut self,
-        current: Option<&ResourceState>,
-        desired: &ResourceDefinition,
-        deleting: bool,
-    ) -> Result<Option<ResourceState>> {
-        let type_name = desired.resource_type.0.as_str();
-        let schema_version = self.schema_version(type_name)?;
-        let (planned, prior_state, config) = self.plan_change(current, desired, deleting).await?;
-        if planned.deferred.is_some() {
-            bail!("Terraform provider deferred PlanResourceChange, which Strata cannot handle");
-        }
-        if !planned.requires_replace.is_empty() {
-            bail!(
-                "Terraform provider requires replacement of resource `{}` after planning",
-                desired.address.0
-            );
-        }
-        let planned_state = planned
-            .planned_state
-            .context("Terraform provider PlanResourceChange returned no planned state")?;
-
-        let applied = unary_rpc_async::<_, apply_resource_change::Response>(
-            &self.channel,
-            self.protocol_version,
-            "ApplyResourceChange",
-            "ApplyResourceChange",
-            apply_resource_change::Request {
-                type_name: type_name.to_owned(),
-                prior_state: Some(prior_state),
-                planned_state: Some(planned_state),
-                config: Some(config),
-                planned_private: planned.planned_private,
-                provider_meta: Some(encode_dynamic(&Value::Null)?),
-                planned_identity: planned.planned_identity,
-            },
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, current, desired),
+        fields(
+            provider = %self.installation.address,
+            resource_id = %desired.address.0,
+            resource_type = %desired.resource_type.0,
+            deleting
         )
-        .await
-        .context("Terraform provider ApplyResourceChange RPC failed")?;
-        self.diagnostics.extend(check_diagnostics(
-            "ApplyResourceChange",
-            &applied.diagnostics,
-        )?);
-        let state_value = applied
-            .new_state
-            .as_ref()
-            .context("Terraform provider ApplyResourceChange returned no new state")?;
-        let value = decode_dynamic(state_value)
-            .context("failed to decode Terraform ApplyResourceChange state")?;
-        if value.is_null() {
-            if deleting {
-                return Ok(None);
-            }
-            bail!("Terraform provider returned null state for a non-delete operation");
-        }
-        if deleting {
-            bail!("Terraform provider returned non-null state for a delete operation");
-        }
-
-        let mut state = make_state_from_value(
-            desired.address.clone(),
-            desired.resource_type.clone(),
-            value,
-            &self.schema,
-        )?;
-        state.sensitive_attributes = desired.sensitive_attributes.clone();
-        state.provider_metadata = terraform_metadata(applied.private, schema_version);
-        Ok(Some(state))
-    }
-
+    )]
     async fn plan_change(
         &mut self,
         current: Option<&ResourceState>,
         desired: &ResourceDefinition,
         deleting: bool,
-    ) -> Result<(
-        plan_resource_change::Response,
-        crate::protocol::generated::DynamicValue,
-        crate::protocol::generated::DynamicValue,
-    )> {
+    ) -> Result<PlannedResourceChange> {
         let type_name = desired.resource_type.0.as_str();
+
         let prior_state = match current {
-            Some(state) => encode_dynamic(&self.upgrade_current_state(state).await?)?,
-            None => encode_dynamic(&Value::Null)?,
+            Some(state) => encode_dynamic_msgpack(&self.upgrade_current_state(state).await?)?,
+            None => encode_dynamic_msgpack(&Value::Null)?,
         };
+
         let proposed_state = if deleting {
-            encode_dynamic(&Value::Null)?
+            encode_dynamic_msgpack(&Value::Null)?
         } else {
-            encode_dynamic(&Value::Object(desired.attributes.clone()))?
+            encode_dynamic_msgpack(&complete_resource_value(
+                &desired.attributes,
+                self.raw_resource_schemas.get(type_name),
+            ))?
         };
+
         let config = if deleting {
-            encode_dynamic(&Value::Null)?
+            encode_dynamic_msgpack(&Value::Null)?
         } else {
             proposed_state.clone()
         };
+
+        let provider_meta = encode_dynamic_msgpack(&Value::Null)?;
         let prior_private = current
             .map(|state| terraform_private(&state.provider_metadata))
             .transpose()?
             .unwrap_or_default();
-        let planned = unary_rpc_async::<_, plan_resource_change::Response>(
+
+        let response = unary_rpc_async::<_, plan_resource_change::Response>(
             &self.channel,
             self.protocol_version,
             "PlanResourceChange",
@@ -767,7 +681,7 @@ impl TerraformProvider {
                 proposed_new_state: Some(proposed_state),
                 config: Some(config.clone()),
                 prior_private,
-                provider_meta: Some(encode_dynamic(&Value::Null)?),
+                provider_meta: Some(provider_meta),
                 client_capabilities: Some(ClientCapabilities::default()),
                 prior_identity: None,
                 planned_private: Vec::new(),
@@ -775,11 +689,102 @@ impl TerraformProvider {
         )
         .await
         .context("Terraform provider PlanResourceChange RPC failed")?;
+
         self.diagnostics.extend(check_diagnostics(
             "PlanResourceChange",
-            &planned.diagnostics,
+            &response.diagnostics,
         )?);
-        Ok((planned, prior_state, config))
+
+        if response.deferred.is_some() {
+            bail!("Terraform provider deferred PlanResourceChange, which Strata cannot handle");
+        }
+
+        Ok(PlannedResourceChange {
+            response,
+            prior_state,
+            config,
+        })
+    }
+
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, desired, planned),
+        fields(
+            provider = %self.installation.address,
+            resource_id = %desired.address.0,
+            resource_type = %desired.resource_type.0,
+            deleting
+        )
+    )]
+    async fn apply_change(
+        &mut self,
+        desired: &ResourceDefinition,
+        planned: PlannedResourceChange,
+        deleting: bool,
+    ) -> Result<Option<ResourceState>> {
+        let type_name = desired.resource_type.0.as_str();
+        let schema_version = self.schema_version(type_name)?;
+
+        let response = planned.response;
+
+        let planned_state = response
+            .planned_state
+            .context("Terraform provider PlanResourceChange returned no planned state")?;
+
+        let applied = unary_rpc_async::<_, apply_resource_change::Response>(
+            &self.channel,
+            self.protocol_version,
+            "ApplyResourceChange",
+            "ApplyResourceChange",
+            apply_resource_change::Request {
+                type_name: type_name.to_owned(),
+                prior_state: Some(planned.prior_state),
+                planned_state: Some(planned_state),
+                config: Some(planned.config),
+                planned_private: response.planned_private,
+                provider_meta: Some(encode_dynamic(&Value::Null)?),
+                planned_identity: response.planned_identity,
+            },
+        )
+        .await
+        .context("Terraform provider ApplyResourceChange RPC failed")?;
+
+        self.diagnostics.extend(check_diagnostics(
+            "ApplyResourceChange",
+            &applied.diagnostics,
+        )?);
+
+        let state_value = applied
+            .new_state
+            .as_ref()
+            .context("Terraform provider ApplyResourceChange returned no new state")?;
+
+        let value = decode_dynamic(state_value)
+            .context("failed to decode Terraform ApplyResourceChange state")?;
+
+        if value.is_null() {
+            if deleting {
+                return Ok(None);
+            }
+
+            bail!("Terraform provider returned null state for a non-delete operation");
+        }
+
+        if deleting {
+            bail!("Terraform provider returned non-null state for a delete operation");
+        }
+
+        let mut state = make_state_from_value(
+            desired.address.clone(),
+            desired.resource_type.clone(),
+            value,
+            &self.schema,
+        )?;
+
+        state.sensitive_attributes = desired.sensitive_attributes.clone();
+        state.provider_metadata = terraform_metadata(applied.private, schema_version);
+
+        Ok(Some(state))
     }
 
     fn schema_version(&self, type_name: &str) -> Result<i64> {
@@ -794,6 +799,15 @@ impl TerraformProvider {
             .map(|schema| schema.version)
     }
 
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, current),
+        fields(
+            provider = %self.installation.address,
+            resource_id = %current.address.0,
+            resource_type = %current.resource_type.0
+        )
+    )]
     async fn upgrade_current_state(&mut self, current: &ResourceState) -> Result<Value> {
         let type_name = current.resource_type.0.as_str();
         let current_version = self.schema_version(type_name)?;
@@ -838,14 +852,333 @@ impl TerraformProvider {
     }
 }
 
-fn build_configure_request(provider_config: &Value) -> Result<configure_provider::Request> {
-    let config = encode_dynamic(provider_config)
+fn build_configure_request(
+    provider_config: &Value,
+    provider_schema: Option<&crate::protocol::generated::Schema>,
+) -> Result<configure_provider::Request> {
+    debug!(rpc = "ConfigureProvider", config_empty = config_is_empty(provider_config), config_structure = %describe_config(provider_config), "encoding Terraform provider configuration (values redacted)");
+    let config = complete_provider_config(provider_config, provider_schema)
+        .context("failed to complete Terraform provider configuration from schema")?;
+    let config = encode_dynamic_msgpack(&config)
         .context("failed to encode Terraform provider configuration")?;
     Ok(configure_provider::Request {
-        terraform_version: "1.0.0".to_owned(),
+        terraform_version: TF_VERSION.to_owned(),
         config: Some(config),
         client_capabilities: Some(ClientCapabilities::default()),
     })
+}
+
+fn spawn_provider_process(
+    installation: &TerraformProviderInstallation,
+) -> Result<(ChildGuard, tokio::process::ChildStdout)> {
+    let mut child = ChildGuard(Some(
+        Command::new(&installation.executable)
+            .envs(env::vars())
+            .env(MAGIC_COOKIE_KEY, MAGIC_COOKIE_VALUE)
+            .env("TF_PROVIDER_LOG", "INFO")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "failed to start Terraform provider `{}` at `{}`",
+                    installation.address,
+                    installation.executable.display()
+                )
+            })?,
+    ));
+    debug!(checkpoint = "tfp.lifecycle.02.process_spawned", provider = %installation.address, version = %installation.version, executable = %installation.executable.display(), pid = ?child.id(), "Terraform provider lifecycle checkpoint");
+
+    let stderr = child
+        .stderr
+        .take()
+        .context("Terraform provider process did not expose stderr")?;
+    let provider_address = installation.address.clone();
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    debug!(checkpoint = "tfp.lifecycle.03.stderr", provider = %provider_address, stderr = %line.trim_end(), "Terraform provider stderr")
+                }
+                Err(error) => {
+                    warn!(provider = %provider_address, %error, "failed to read Terraform provider stderr");
+                    break;
+                }
+            }
+        }
+    });
+
+    let stdout = child
+        .stdout
+        .take()
+        .context("Terraform provider process did not expose stdout for handshake")?;
+    Ok((child, stdout))
+}
+
+async fn read_handshake(
+    stdout: tokio::process::ChildStdout,
+    installation: &TerraformProviderInstallation,
+    pid: Option<u32>,
+) -> Result<Handshake> {
+    let mut reader = BufReader::new(stdout);
+    let mut handshake_line = String::new();
+    let read = tokio::time::timeout(STARTUP_TIMEOUT, reader.read_line(&mut handshake_line))
+        .await
+        .with_context(|| {
+            format!(
+                "Terraform provider `{}` did not complete its handshake within {} seconds",
+                installation.address,
+                STARTUP_TIMEOUT.as_secs()
+            )
+        })??;
+    if read == 0 {
+        bail!("Terraform provider exited before writing its handshake");
+    }
+    tokio::spawn(async move {
+        if let Err(error) = io::copy(&mut reader, &mut io::sink()).await {
+            debug!(%error, "failed to drain Terraform provider stdout");
+        }
+    });
+    let handshake = match Handshake::parse(&handshake_line) {
+        Ok(handshake) => handshake,
+        Err(error) => {
+            return Err(error).context("Terraform provider returned an invalid handshake");
+        }
+    };
+    debug!(checkpoint = "tfp.lifecycle.04.handshake_received", provider = %installation.address, version = %installation.version, executable = %installation.executable.display(), pid = ?pid, protocol_version = handshake.protocol_version, "Terraform provider lifecycle checkpoint");
+    debug!(
+        provider = %installation.address,
+        protocol_version = handshake.protocol_version,
+        transport = %handshake.network,
+        "Completed Terraform plugin handshake"
+    );
+    Ok(handshake)
+}
+
+async fn fetch_metadata_and_schema(
+    channel: &Channel,
+    protocol_version: u32,
+    address: &strata_core::manifest::ProviderAddress,
+) -> Result<(
+    GetMetadataResponse,
+    get_provider_schema::Response,
+    Vec<String>,
+)> {
+    let (metadata_result, schema_result) = tokio::join!(
+        unary_rpc_with_timeout_async::<_, get_metadata::Response>(
+            channel,
+            protocol_version,
+            "GetMetadata",
+            "GetMetadata",
+            get_metadata::Request {},
+            STARTUP_TIMEOUT,
+        ),
+        async {
+            if protocol_version == 5 {
+                unary_rpc_with_timeout_async::<
+                    _,
+                    crate::protocol::generated_v5::get_provider_schema::Response,
+                >(
+                    channel,
+                    protocol_version,
+                    "GetSchema",
+                    "GetProviderSchema",
+                    crate::protocol::generated_v5::get_provider_schema::Request {},
+                    STARTUP_TIMEOUT,
+                )
+                .await
+                .map(convert_v5_schema_response)
+                .context("Terraform provider GetSchema RPC failed")
+            } else {
+                unary_rpc_with_timeout_async::<_, get_provider_schema::Response>(
+                    channel,
+                    protocol_version,
+                    "GetSchema",
+                    "GetProviderSchema",
+                    get_provider_schema::Request {},
+                    STARTUP_TIMEOUT,
+                )
+                .await
+                .context("Terraform provider GetProviderSchema RPC failed")
+            }
+        }
+    );
+
+    let metadata = match metadata_result {
+        Ok(metadata) => metadata,
+        Err(error) if is_unimplemented_rpc(&error) => {
+            debug!(
+                provider = ?address,
+                "Terraform provider does not implement optional GetMetadata RPC"
+            );
+            get_metadata::Response::default()
+        }
+        Err(error) => return Err(error).context("Terraform provider GetMetadata RPC failed"),
+    };
+    let mut diagnostics = check_diagnostics("GetMetadata", &metadata.diagnostics)?;
+    let schema_response = schema_result?;
+    diagnostics.extend(check_diagnostics(
+        "GetProviderSchema",
+        &schema_response.diagnostics,
+    )?);
+    Ok((metadata, schema_response, diagnostics))
+}
+
+#[derive(Clone, Copy)]
+enum BlockCompletionMode {
+    ResourceValue,
+    ProviderConfig,
+}
+
+fn complete_resource_value(
+    attributes: &Map<String, Value>,
+    resource_schema: Option<&crate::protocol::generated::Schema>,
+) -> Value {
+    let mut proposed = attributes.clone();
+    if let Some(block) = resource_schema.and_then(|schema| schema.block.as_ref()) {
+        complete_block(&mut proposed, block, BlockCompletionMode::ResourceValue);
+    }
+    Value::Object(proposed)
+}
+
+fn complete_attributes_value(
+    values: &mut Map<String, Value>,
+    attributes: &[crate::protocol::generated::schema::Attribute],
+) {
+    for attribute in attributes {
+        let Some(value) = values.get_mut(&attribute.name) else {
+            values.insert(attribute.name.clone(), Value::Null);
+            continue;
+        };
+        if let (Some(nested_type), Value::Object(object)) = (&attribute.nested_type, value) {
+            complete_attributes_value(object, &nested_type.attributes);
+        }
+    }
+}
+
+fn complete_provider_config(
+    config: &Value,
+    provider_schema: Option<&crate::protocol::generated::Schema>,
+) -> Result<Value> {
+    let Some(schema) = provider_schema else {
+        return Ok(config.clone());
+    };
+    let Value::Object(config) = config else {
+        bail!("Terraform provider configuration must be an object");
+    };
+    let mut config = config.clone();
+    if let Some(block) = &schema.block {
+        complete_block(&mut config, block, BlockCompletionMode::ProviderConfig);
+    }
+    Ok(Value::Object(config))
+}
+
+fn complete_block(
+    values: &mut Map<String, Value>,
+    block: &crate::protocol::generated::schema::Block,
+    mode_kind: BlockCompletionMode,
+) {
+    match mode_kind {
+        BlockCompletionMode::ResourceValue => {
+            complete_attributes_value(values, &block.attributes);
+        }
+        BlockCompletionMode::ProviderConfig => {
+            for attribute in &block.attributes {
+                values.entry(attribute.name.clone()).or_insert(Value::Null);
+            }
+        }
+    }
+
+    for nested in &block.block_types {
+        let mode =
+            crate::protocol::generated::schema::nested_block::NestingMode::try_from(nested.nesting)
+                .unwrap_or(crate::protocol::generated::schema::nested_block::NestingMode::Invalid);
+        let value = values
+            .entry(nested.type_name.clone())
+            .or_insert_with(|| match mode {
+                crate::protocol::generated::schema::nested_block::NestingMode::List
+                | crate::protocol::generated::schema::nested_block::NestingMode::Set => {
+                    Value::Array(Vec::new())
+                }
+                crate::protocol::generated::schema::nested_block::NestingMode::Map => {
+                    Value::Object(Map::new())
+                }
+                crate::protocol::generated::schema::nested_block::NestingMode::Group => {
+                    let mut object = Map::new();
+                    if let Some(block) = &nested.block {
+                        complete_block(&mut object, block, mode_kind);
+                    }
+                    Value::Object(object)
+                }
+                _ => Value::Null,
+            });
+        let Some(nested_schema) = nested.block.as_ref() else {
+            continue;
+        };
+        match (mode, value) {
+            (
+                crate::protocol::generated::schema::nested_block::NestingMode::Single
+                | crate::protocol::generated::schema::nested_block::NestingMode::Group,
+                Value::Object(object),
+            ) => complete_block(object, nested_schema, mode_kind),
+            (
+                crate::protocol::generated::schema::nested_block::NestingMode::List
+                | crate::protocol::generated::schema::nested_block::NestingMode::Set,
+                Value::Array(items),
+            ) => {
+                for item in items {
+                    if let Value::Object(object) = item {
+                        complete_block(object, nested_schema, mode_kind);
+                    }
+                }
+            }
+            (
+                crate::protocol::generated::schema::nested_block::NestingMode::Map,
+                Value::Object(items),
+            ) => {
+                for item in items.values_mut() {
+                    if let Value::Object(object) = item {
+                        complete_block(object, nested_schema, mode_kind);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn config_is_empty(value: &Value) -> bool {
+    matches!(value, Value::Null) || matches!(value, Value::Object(map) if map.is_empty())
+}
+
+fn describe_config(value: &Value) -> String {
+    fn describe(value: &Value) -> serde_json::Value {
+        match value {
+            Value::Object(map) => {
+                let fields = map
+                    .iter()
+                    .map(|(key, value)| (key.clone(), describe(value)))
+                    .collect::<serde_json::Map<_, _>>();
+                serde_json::json!({ "type": "object", "fields": fields })
+            }
+            Value::Array(values) => serde_json::json!({
+                "type": "array",
+                "length": values.len(),
+                "items": values.first().map(describe)
+            }),
+            Value::String(_) => serde_json::json!({ "type": "string", "redacted": true }),
+            Value::Number(_) => serde_json::json!({ "type": "number", "redacted": true }),
+            Value::Bool(_) => serde_json::json!({ "type": "boolean", "redacted": true }),
+            Value::Null => serde_json::json!({ "type": "null" }),
+        }
+    }
+    describe(value).to_string()
 }
 
 async fn connect(handshake: &Handshake) -> Result<Channel> {
@@ -937,7 +1270,9 @@ where
         method,
         "Sending Terraform provider gRPC request"
     );
-    let mut client = Grpc::new(channel);
+    let mut client = Grpc::new(channel)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_SIZE)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_SIZE);
     client
         .ready()
         .await
@@ -1084,6 +1419,13 @@ fn check_diagnostics(
             .as_ref()
             .map(|path| format!("{} at {}", detail, format_attribute_path(path)))
             .unwrap_or(detail);
+        debug!(
+            rpc = method,
+            severity = ?severity,
+            has_detail = !diagnostic.detail.is_empty(),
+            attribute_path = ?diagnostic.attribute.as_ref().map(format_attribute_path),
+            "Terraform provider diagnostic (message redacted)"
+        );
         match severity {
             crate::protocol::generated::diagnostic::Severity::Warning => {
                 warn!(
@@ -1174,6 +1516,8 @@ fn make_state_from_value(
         address,
         resource_type,
         attributes,
+        create_before_destroy: false,
+        provider: None,
         depends_on: Vec::new(),
         sensitive_attributes,
         provider_metadata: Default::default(),
@@ -1392,9 +1736,9 @@ mod tests {
                 Server::builder()
                     .add_service(MockProviderV5)
                     .serve_with_shutdown(address, async {
-					    let _ = shutdown_rx.await;
-					    eprintln!("gRPC shutdown signal received");
-					})
+                        let _ = shutdown_rx.await;
+                        eprintln!("gRPC shutdown signal received");
+                    })
                     .await
                     .unwrap();
             });
@@ -1432,6 +1776,8 @@ mod tests {
                 "filename".to_owned(),
                 Value::String("test1".to_owned()),
             )]),
+            recreate: false,
+            create_before_destroy: false,
             depends_on: Vec::new(),
             sensitive_attributes: BTreeSet::new(),
         };
@@ -1441,17 +1787,17 @@ mod tests {
         assert_eq!(state.attributes["filename"], "test1");
         assert_eq!(provider.take_diagnostics(), ["v5 data source warning"]);
 
-		let start = std::time::Instant::now();
-		provider.shutdown().await.unwrap();
-		eprintln!("provider shutdown: {:?}", start.elapsed());
-        
+        let start = std::time::Instant::now();
+        provider.shutdown().await.unwrap();
+        eprintln!("provider shutdown: {:?}", start.elapsed());
+
         drop(provider);
 
-		let _ = shutdown_tx.send(());
-		eprintln!("shutdown signal sent");
+        let _ = shutdown_tx.send(());
+        eprintln!("shutdown signal sent");
 
-		server.join().unwrap();
-		eprintln!("server joined");
+        server.join().unwrap();
+        eprintln!("server joined");
     }
 
     #[tokio::test]
@@ -1503,6 +1849,8 @@ mod tests {
                 "name".to_owned(),
                 Value::String("first".to_owned()),
             )]),
+            recreate: false,
+            create_before_destroy: false,
             depends_on: Vec::new(),
             sensitive_attributes: BTreeSet::new(),
         };
@@ -1513,6 +1861,8 @@ mod tests {
                 "name".to_owned(),
                 Value::String("query".to_owned()),
             )]),
+            recreate: false,
+            create_before_destroy: false,
             depends_on: Vec::new(),
             sensitive_attributes: BTreeSet::new(),
         };
@@ -1545,11 +1895,12 @@ mod tests {
             )]),
             ..definition.clone()
         };
-        assert!(
+        assert_eq!(
             provider
-                .requires_replacement(&created, &replacement)
+                .replacement_attributes(&created, &replacement)
                 .await
-                .unwrap()
+                .unwrap(),
+            ["name"]
         );
 
         let desired = ResourceDefinition {
@@ -1637,6 +1988,104 @@ mod tests {
         );
     }
 
+    #[test]
+    fn configure_request_completes_provider_schema_and_uses_msgpack() {
+        use crate::protocol::generated::schema::{Block, NestedBlock};
+
+        let schema = Schema {
+            block: Some(Block {
+                attributes: vec![
+                    crate::protocol::generated::schema::Attribute {
+                        name: "region".to_owned(),
+                        ..Default::default()
+                    },
+                    crate::protocol::generated::schema::Attribute {
+                        name: "profile".to_owned(),
+                        ..Default::default()
+                    },
+                ],
+                block_types: vec![NestedBlock {
+                    type_name: "assume_role".to_owned(),
+                    nesting: crate::protocol::generated::schema::nested_block::NestingMode::List
+                        as i32,
+                    block: Some(Block {
+                        attributes: vec![
+                            crate::protocol::generated::schema::Attribute {
+                                name: "role_arn".to_owned(),
+                                ..Default::default()
+                            },
+                            crate::protocol::generated::schema::Attribute {
+                                name: "session_name".to_owned(),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = serde_json::json!({
+            "region": "eu-central-1",
+            "assume_role": [{ "role_arn": "arn:aws:iam::123456789012:role/test" }]
+        });
+
+        let request = build_configure_request(&config, Some(&schema)).unwrap();
+        let dynamic = request.config.as_ref().unwrap();
+        assert!(dynamic.json.is_empty());
+        assert!(!dynamic.msgpack.is_empty());
+        assert_eq!(request.terraform_version, "1.13.2");
+        assert_eq!(
+            decode_dynamic(dynamic).unwrap(),
+            serde_json::json!({
+                "region": "eu-central-1",
+                "profile": null,
+                "assume_role": [{
+                    "role_arn": "arn:aws:iam::123456789012:role/test",
+                    "session_name": null
+                }]
+            })
+        );
+    }
+
+    #[test]
+    fn plan_values_complete_resource_schema_and_use_msgpack() {
+        let schema = Schema {
+            block: Some(tf_schema::Block {
+                attributes: vec![
+                    tf_schema::Attribute {
+                        name: "name".to_owned(),
+                        r#type: br#""string""#.to_vec(),
+                        required: true,
+                        ..Default::default()
+                    },
+                    tf_schema::Attribute {
+                        name: "identity".to_owned(),
+                        r#type: br#""string""#.to_vec(),
+                        computed: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let proposed = complete_resource_value(
+            &serde_json::json!({"name": "web"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            Some(&schema),
+        );
+        let encoded = encode_dynamic_msgpack(&proposed).unwrap();
+        assert!(encoded.json.is_empty());
+        let decoded = decode_dynamic(&encoded).unwrap();
+        assert_eq!(decoded["name"], "web");
+        assert!(decoded["identity"].is_null());
+    }
+
     #[derive(Clone)]
     struct MockProvider;
 
@@ -1719,12 +2168,30 @@ mod tests {
                 "/tfplugin6.Provider/PlanResourceChange" => Box::pin(async move {
                     let service = service_fn(
                         |request: Request<plan_resource_change::Request>| async {
-                            let proposed =
-                                request.into_inner().proposed_new_state.ok_or_else(|| {
-                                    Status::invalid_argument("missing proposed state")
+                            let request = request.into_inner();
+                            for (name, value) in [
+                                ("prior_state", request.prior_state.as_ref()),
+                                ("proposed_new_state", request.proposed_new_state.as_ref()),
+                                ("config", request.config.as_ref()),
+                                ("provider_meta", request.provider_meta.as_ref()),
+                            ] {
+                                let value = value.ok_or_else(|| {
+                                    Status::invalid_argument(format!("missing {name}"))
                                 })?;
+                                if value.msgpack.is_empty() || !value.json.is_empty() {
+                                    return Err(Status::invalid_argument(format!(
+                                        "{name} must use MessagePack"
+                                    )));
+                                }
+                            }
+                            let proposed = request.proposed_new_state.unwrap();
                             let value = decode_dynamic(&proposed)
                                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
+                            if value.is_object() && value.get("id").is_none() {
+                                return Err(Status::invalid_argument(
+                                    "schema-completed proposed state must include id",
+                                ));
+                            }
                             let requires_replace = value
                                 .get("name")
                                 .and_then(Value::as_str)

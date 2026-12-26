@@ -132,27 +132,18 @@ impl ProviderInstance {
         let Some(state) = state else {
             return Ok(None);
         };
-        if state.address != address {
-            bail!(
-                "provider returned state for `{}` while reading `{address}`",
-                state.address
-            );
-        }
-
-        let attributes = serde_json::from_str(&state.attributes)
-            .context("provider returned resource attributes that are not valid JSON")?;
-
-        Ok(Some(ResourceState {
-            address: ResourceId(state.address),
-            resource_type,
-            attributes,
-            depends_on: Vec::new(),
-            sensitive_attributes: Default::default(),
-            provider_metadata: Default::default(),
-        }))
+        from_wit_state(state, address, resource_type, "reading").map(Some)
     }
 
     /// Queries a data source. This is separate from managed resource refresh.
+    #[tracing::instrument(
+        level = "debug",
+        skip(self, definition),
+        fields(
+            resource_id = %definition.address.0,
+            resource_type = %definition.resource_type.0
+        )
+    )]
     pub async fn read_data_source(
         &mut self,
         definition: ResourceDefinition,
@@ -165,7 +156,12 @@ impl ProviderInstance {
             .call_read_data_source(&mut self.store, &definition)
             .await?;
         let state = result.map_err(|e| anyhow::anyhow!("{}: {}", e.code, e.message))?;
-        from_wit_state(state, &expected_address, resource_type)
+        from_wit_state(
+            state,
+            &expected_address,
+            resource_type,
+            "executing resource",
+        )
     }
 
     /// Executes a `Create`, `Update`, or `Delete` resource operation against the provider component.
@@ -181,6 +177,11 @@ impl ProviderInstance {
             (ResourceOperation::Create, OperationInput::Create { definition }) => {
                 let expected_address = definition.address.0.clone();
                 let resource_type = definition.resource_type.clone();
+                tracing::debug!(
+                    resource_id = %expected_address,
+                    resource_type = %resource_type.0,
+                    "Invoking WASM provider create"
+                );
                 let definition = to_wit_definition(definition)?;
                 let result = provider.call_create(&mut self.store, &definition).await?;
                 let state =
@@ -189,11 +190,17 @@ impl ProviderInstance {
                     state,
                     &expected_address,
                     resource_type,
+                    "executing resource",
                 )?))
             }
             (ResourceOperation::Update, OperationInput::Update { current, desired }) => {
                 let expected_address = desired.address.0.clone();
                 let resource_type = desired.resource_type.clone();
+                tracing::debug!(
+                    resource_id = %expected_address,
+                    resource_type = %resource_type.0,
+                    "Invoking WASM provider update"
+                );
                 let current = to_wit_state(current)?;
                 let desired = to_wit_definition(desired)?;
                 let result = provider
@@ -205,9 +212,15 @@ impl ProviderInstance {
                     state,
                     &expected_address,
                     resource_type,
+                    "executing resource",
                 )?))
             }
             (ResourceOperation::Delete, OperationInput::Delete { state }) => {
+                tracing::debug!(
+                    resource_id = %state.address.0,
+                    resource_type = %state.resource_type.0,
+                    "Invoking WASM provider delete"
+                );
                 let state = to_wit_state(state)?;
                 let result = provider.call_delete(&mut self.store, &state).await?;
                 result.map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
@@ -246,10 +259,11 @@ fn from_wit_state(
     state: WitResourceState,
     expected_address: &str,
     resource_type: ResourceType,
+    operation_label: &str,
 ) -> anyhow::Result<ResourceState> {
     if state.address != expected_address {
         bail!(
-            "provider returned state for `{}` while executing resource `{expected_address}`",
+            "provider returned state for `{}` while {operation_label} `{expected_address}`",
             state.address
         );
     }
@@ -261,6 +275,8 @@ fn from_wit_state(
         address: ResourceId(state.address),
         resource_type,
         attributes,
+        create_before_destroy: false,
+        provider: None,
         depends_on: Vec::new(),
         sensitive_attributes: Default::default(),
         provider_metadata: Default::default(),

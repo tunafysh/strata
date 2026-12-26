@@ -54,6 +54,18 @@ pub fn encode_dynamic(value: &Value) -> Result<DynamicValue> {
     }
 }
 
+/// Encodes a Terraform DynamicValue using its MessagePack wire representation.
+pub(crate) fn encode_dynamic_msgpack(value: &Value) -> Result<DynamicValue> {
+    let value = json_to_messagepack(value)?;
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, &value)
+        .context("failed to encode Terraform dynamic value as MessagePack")?;
+    Ok(DynamicValue {
+        msgpack: bytes,
+        json: Vec::new(),
+    })
+}
+
 fn messagepack_to_json(value: MessagePackValue) -> Result<Value> {
     match value {
         MessagePackValue::Nil => Ok(Value::Null),

@@ -18,12 +18,13 @@ pub async fn server(project: Option<impl AsRef<Path>>) -> Result<(), ErrorData> 
         .await
         .map_err(|e| ErrorData::new(ErrorCode(2), e.to_string(), None))?;
 
-    info!("Server made, Running.");
+    info!("MCP server started");
 
     server
         .waiting()
         .await
         .map_err(|e| ErrorData::new(ErrorCode(1), e.to_string(), None))?;
 
+    info!("MCP server stopped");
     Ok(())
 }

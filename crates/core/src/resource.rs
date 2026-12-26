@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
+    fmt::{self, Display},
 };
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,12 @@ pub type ResourceAttributes = Map<String, Value>;
 #[serde(transparent)]
 pub struct ResourceId(pub String);
 
+impl Display for ResourceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// Provider-declared resource type name (for example `local_file`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -26,6 +32,12 @@ pub struct ResourceDefinition {
     pub address: ResourceId,
     pub resource_type: ResourceType,
     pub attributes: ResourceAttributes,
+    /// Requests creation of a replacement before deletion of the current resource.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub create_before_destroy: bool,
+    /// Requests deletion and recreation of a resource no matter if any changes were made.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recreate: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<ResourceId>,
     /// Marks attributes for redaction in logs; values are still passed to providers.
@@ -39,6 +51,12 @@ pub struct ResourceState {
     pub address: ResourceId,
     pub resource_type: ResourceType,
     pub attributes: ResourceAttributes,
+    /// Requests creation of a replacement before deletion of the current resource.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub create_before_destroy: bool,
+    /// Provider identifier that manages this resource, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<ResourceId>,
     /// Marks attributes for redaction; state-file persistence omits their values.
@@ -49,12 +67,17 @@ pub struct ResourceState {
     pub provider_metadata: BTreeMap<String, Value>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl fmt::Debug for ResourceDefinition {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ResourceDefinition")
             .field("address", &self.address)
             .field("resource_type", &self.resource_type)
+            .field("create_before_destroy", &self.create_before_destroy)
             .field(
                 "attributes",
                 &redacted_attributes(&self.attributes, &self.sensitive_attributes),
@@ -70,6 +93,8 @@ impl fmt::Debug for ResourceState {
             .debug_struct("ResourceState")
             .field("address", &self.address)
             .field("resource_type", &self.resource_type)
+            .field("create_before_destroy", &self.create_before_destroy)
+            .field("provider", &self.provider)
             .field(
                 "attributes",
                 &redacted_attributes(&self.attributes, &self.sensitive_attributes),
@@ -83,21 +108,43 @@ impl fmt::Debug for ResourceState {
     }
 }
 
-fn redacted_attributes(
+/// Placeholder string displayed in place of sensitive attribute values.
+pub const SENSITIVE_VALUE_MARKER: &str = "(sensitive value)";
+
+impl ResourceState {
+    /// Returns a copy of `attributes` with sensitive entries replaced by `(sensitive value)`.
+    ///
+    /// Sensitive keys omitted from persisted state are included with the redaction marker.
+    pub fn redacted_attributes(&self) -> ResourceAttributes {
+        redacted_attributes(&self.attributes, &self.sensitive_attributes)
+    }
+}
+
+/// Returns a copy of `attributes` with any key in `sensitive_attributes` redacted.
+///
+/// Keys present in `sensitive_attributes` whose values were stripped during state persistence
+/// are also populated with `(sensitive value)`.
+pub fn redacted_attributes(
     attributes: &ResourceAttributes,
     sensitive_attributes: &BTreeSet<String>,
 ) -> ResourceAttributes {
-    attributes
-        .iter()
-        .map(|(name, value)| {
-            let value = if sensitive_attributes.contains(name) {
-                Value::String("(sensitive value)".to_owned())
-            } else {
-                value.clone()
-            };
-            (name.clone(), value)
-        })
-        .collect()
+    let mut redacted = ResourceAttributes::with_capacity(
+        attributes.len().saturating_add(sensitive_attributes.len()),
+    );
+    for (name, value) in attributes {
+        let value = if sensitive_attributes.contains(name) {
+            Value::String(SENSITIVE_VALUE_MARKER.to_owned())
+        } else {
+            value.clone()
+        };
+        redacted.insert(name.clone(), value);
+    }
+    for name in sensitive_attributes {
+        redacted
+            .entry(name.clone())
+            .or_insert_with(|| Value::String(SENSITIVE_VALUE_MARKER.to_owned()));
+    }
+    redacted
 }
 
 /// Lifecycle operation executed against a provider.
@@ -106,6 +153,7 @@ fn redacted_attributes(
 pub enum ResourceOperation {
     Read,
     Create,
+    ReCreate,
     Update,
     Delete,
 }
@@ -160,6 +208,8 @@ mod tests {
         ResourceDefinition {
             address: ResourceId("file.example".to_owned()),
             resource_type: ResourceType("local_file".to_owned()),
+            create_before_destroy: false,
+            recreate: false,
             attributes: serde_json::from_value(json!({
                 "filename": "hello.txt",
                 "metadata": { "owner": "test" }
@@ -191,6 +241,8 @@ mod tests {
                 address: ResourceId("file.example".to_owned()),
                 resource_type: ResourceType("local_file".to_owned()),
                 attributes: definition().attributes.clone(),
+                create_before_destroy: false,
+                provider: None,
                 depends_on: Vec::new(),
                 sensitive_attributes: BTreeSet::new(),
                 provider_metadata: BTreeMap::new(),
@@ -260,6 +312,8 @@ mod tests {
                 address: ResourceId("file.example".to_owned()),
                 resource_type: ResourceType("local_file".to_owned()),
                 attributes: definition().attributes,
+                create_before_destroy: false,
+                provider: None,
                 depends_on: Vec::new(),
                 sensitive_attributes: BTreeSet::new(),
                 provider_metadata: BTreeMap::new(),
@@ -287,5 +341,93 @@ mod tests {
                 .get("sensitive_attributes")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn resource_lifecycle_setting_round_trips_and_defaults_for_legacy_json() {
+        let definition = ResourceDefinition {
+            create_before_destroy: true,
+            ..definition()
+        };
+        let serialized = serde_json::to_value(&definition).unwrap();
+        assert_eq!(serialized["create_before_destroy"], true);
+        assert!(
+            serde_json::from_value::<ResourceDefinition>(serialized)
+                .unwrap()
+                .create_before_destroy
+        );
+
+        let legacy = serde_json::json!({
+            "address": "local_file.example",
+            "resource_type": "local_file",
+            "attributes": {}
+        });
+        assert!(
+            !serde_json::from_value::<ResourceDefinition>(legacy)
+                .unwrap()
+                .create_before_destroy
+        );
+    }
+
+    #[test]
+    fn resource_state_lifecycle_and_provider_round_trip_with_legacy_defaults() {
+        let state = ResourceState {
+            address: ResourceId("local_file.example".to_owned()),
+            resource_type: ResourceType("local_file".to_owned()),
+            attributes: definition().attributes,
+            create_before_destroy: true,
+            provider: Some("registry.terraform.io/hashicorp/local".to_owned()),
+            depends_on: Vec::new(),
+            sensitive_attributes: BTreeSet::new(),
+            provider_metadata: BTreeMap::new(),
+        };
+        let serialized = serde_json::to_value(&state).unwrap();
+        assert_eq!(serialized["create_before_destroy"], true);
+        assert_eq!(
+            serialized["provider"],
+            "registry.terraform.io/hashicorp/local"
+        );
+        assert_eq!(
+            serde_json::from_value::<ResourceState>(serialized).unwrap(),
+            state
+        );
+
+        let legacy = serde_json::json!({
+            "address": "local_file.example",
+            "resource_type": "local_file",
+            "attributes": {}
+        });
+        let parsed: ResourceState = serde_json::from_value(legacy).unwrap();
+        assert!(!parsed.create_before_destroy);
+        assert!(parsed.provider.is_none());
+    }
+
+    #[test]
+    fn redacted_attributes_includes_sensitive_keys_omitted_from_persisted_state() {
+        let mut attributes = ResourceAttributes::new();
+        attributes.insert("filename".to_owned(), json!("keep.txt"));
+
+        let state = ResourceState {
+            address: ResourceId("local_file.keep".to_owned()),
+            resource_type: ResourceType("local_file".to_owned()),
+            attributes,
+            create_before_destroy: false,
+            provider: None,
+            depends_on: Vec::new(),
+            sensitive_attributes: BTreeSet::from(["content".to_owned()]),
+            provider_metadata: BTreeMap::new(),
+        };
+
+        let serialized = serde_json::to_value(&state).unwrap();
+        let deserialized: ResourceState = serde_json::from_value(serialized).unwrap();
+        assert_eq!(
+            deserialized.sensitive_attributes,
+            BTreeSet::from(["content".to_owned()])
+        );
+
+        let redacted = deserialized.redacted_attributes();
+        assert_eq!(redacted["filename"], json!("keep.txt"));
+        assert_eq!(redacted["content"], json!("(sensitive value)"));
+        assert!(format!("{deserialized:?}").contains("(sensitive value)"));
     }
 }

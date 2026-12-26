@@ -5,7 +5,9 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 strata-core.workspace = true
 serde_json.workspace = true
 strum = { version = "0.28.0", features = ["derive"] }
 tracing.workspace = true
+petgraph = "0.8.3"

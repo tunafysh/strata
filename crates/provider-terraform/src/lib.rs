@@ -47,6 +47,7 @@ impl TerraformAdapter {
     }
 
     /// Scans `root` for Terraform provider binaries and updates the discovered list.
+    #[tracing::instrument(level = "debug", skip(self), fields(root = %self.root.display()))]
     pub fn discover(&mut self) -> Result<&[TerraformProviderInstallation]> {
         self.installations = discover_providers(&self.root).with_context(|| {
             format!(
@@ -54,6 +55,10 @@ impl TerraformAdapter {
                 self.root.display()
             )
         })?;
+        tracing::debug!(
+            discovered = self.installations.len(),
+            "Completed Terraform provider discovery"
+        );
         Ok(&self.installations)
     }
 
@@ -63,8 +68,10 @@ impl TerraformAdapter {
     }
 
     /// Launches the single discovered provider matching `provider` (by short name or full address).
+    #[tracing::instrument(level = "debug", skip(self), fields(provider))]
     pub async fn launch_provider(&mut self, provider: &str) -> Result<()> {
         if self.running.contains_key(provider) {
+            tracing::debug!(provider, "Terraform provider already running");
             return Ok(());
         }
         let matches = self
@@ -87,11 +94,13 @@ impl TerraformAdapter {
         let instance = TerraformProvider::launch(installation)
             .await
             .with_context(|| format!("failed to launch Terraform provider `{key}`"))?;
-        self.running.insert(key, instance);
+        self.running.insert(key.clone(), instance);
+        tracing::info!(provider = %key, "Launched Terraform provider");
         Ok(())
     }
 
     /// Launches every discovered provider, failing if multiple versions share the same address.
+    #[tracing::instrument(level = "debug", skip(self), fields(installations = self.installations.len()))]
     pub async fn launch_all_providers(&mut self) -> Result<()> {
         let installations = self.installations.clone();
         let mut sources = BTreeMap::<String, usize>::new();
@@ -112,10 +121,12 @@ impl TerraformAdapter {
     }
 
     /// Gracefully stops all running Terraform provider child processes.
+    #[tracing::instrument(level = "debug", skip(self), fields(running = self.running.len()))]
     pub async fn shutdown(&mut self) -> Result<()> {
         let mut errors = Vec::new();
         for (source, provider) in &mut self.running {
             if let Err(error) = provider.shutdown().await {
+                tracing::warn!(provider = %source, error = %error, "Terraform provider shutdown failed");
                 errors.push(format!("{source}: {error:#}"));
             }
         }
