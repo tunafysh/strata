@@ -6,7 +6,10 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
 };
-use strata_config::{DiagnosticSeverity, SourceRange, StarlarkEngine, ValidationDiagnostic};
+use strata_config::{
+    StarlarkEngine,
+    structs::{DiagnosticSeverity, SourceRange, ValidationDiagnostic},
+};
 use strata_core::{
     config::StrataConfiguration,
     resource::{
@@ -440,6 +443,7 @@ impl Engine {
             address: current.address.clone(),
             resource_type: current.resource_type.clone(),
             attributes: current.attributes.clone(),
+            attribute_references: Vec::new(),
             create_before_destroy: current.create_before_destroy,
             recreate: false,
             depends_on: current.depends_on.clone(),

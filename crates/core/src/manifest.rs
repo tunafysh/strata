@@ -52,7 +52,7 @@ impl std::fmt::Display for ProviderAddress {
     }
 }
 
-// Sana alkış yok, anca finger snap
+/// Sana alkış yok, anca finger snap.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {

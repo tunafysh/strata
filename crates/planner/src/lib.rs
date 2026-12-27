@@ -326,6 +326,7 @@ mod tests {
             address: ResourceId(address.to_owned()),
             resource_type: ResourceType("local_file".to_owned()),
             attributes: serde_json::from_value(attributes).unwrap(),
+            attribute_references: Vec::new(),
             create_before_destroy: false,
             recreate: false,
             depends_on: Vec::new(),

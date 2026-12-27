@@ -22,7 +22,7 @@ use lsp_types::{
         Notification as LspNotification, PublishDiagnostics,
     },
 };
-use strata_config::{DiagnosticSeverity, ValidationDiagnostic};
+use strata_config::structs::{DiagnosticSeverity, ValidationDiagnostic};
 use strata_engine::Engine;
 
 #[derive(Debug, Clone)]

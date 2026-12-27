@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use strata_config::structs::DiagnosticSeverity;
 use strata_core::{
     DownloadProgress, config::StrataConfiguration, resource::SENSITIVE_VALUE_MARKER,
 };
@@ -677,9 +678,9 @@ async fn handle_validate(project: &Path) -> Result<()> {
     let mut warnings = 0;
     for diagnostic in diagnostics {
         match diagnostic.severity {
-            strata_config::DiagnosticSeverity::Error => errors += 1,
-            strata_config::DiagnosticSeverity::Warning => warnings += 1,
-            strata_config::DiagnosticSeverity::Information => {}
+            DiagnosticSeverity::Error => errors += 1,
+            DiagnosticSeverity::Warning => warnings += 1,
+            DiagnosticSeverity::Information => {}
         }
         println!(
             "{}:{}:{}: {}: {}",
@@ -687,9 +688,9 @@ async fn handle_validate(project: &Path) -> Result<()> {
             diagnostic.range.start.line + 1,
             diagnostic.range.start.column + 1,
             match diagnostic.severity {
-                strata_config::DiagnosticSeverity::Error => "error",
-                strata_config::DiagnosticSeverity::Warning => "warning",
-                strata_config::DiagnosticSeverity::Information => "info",
+                DiagnosticSeverity::Error => "error",
+                DiagnosticSeverity::Warning => "warning",
+                DiagnosticSeverity::Information => "info",
             },
             diagnostic.message
         );

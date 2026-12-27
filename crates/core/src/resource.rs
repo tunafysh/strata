@@ -32,6 +32,8 @@ pub struct ResourceDefinition {
     pub address: ResourceId,
     pub resource_type: ResourceType,
     pub attributes: ResourceAttributes,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attribute_references: Vec<AttributeReference>,
     /// Requests creation of a replacement before deletion of the current resource.
     #[serde(default, skip_serializing_if = "is_false")]
     pub create_before_destroy: bool,
@@ -199,6 +201,13 @@ pub struct OperationError {
 /// Convenience result alias for provider resource operations.
 pub type OperationResult = Result<OperationOutput, OperationError>;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttributeReference {
+    pub attribute: String,
+    pub resource: ResourceId,
+    pub attribute_path: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +224,7 @@ mod tests {
                 "metadata": { "owner": "test" }
             }))
             .unwrap(),
+            attribute_references: Vec::new(),
             depends_on: Vec::new(),
             sensitive_attributes: BTreeSet::new(),
         }
