@@ -1,16 +1,15 @@
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    cell::RefCell, collections::{BTreeMap, BTreeSet}, fs, path::{Component, Path, PathBuf},
 };
 
-use anyhow::{anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use starlark::{
     eval::Evaluator,
     values::{Heap, Value, ValueLike as _, dict::DictRef, list::ListRef, none::NoneType},
 };
 use strata_core::{
-    resource::{AttributeReference, ResourceAttributes, ResourceId}, schema::{AttributeType, ProviderSchema, ResourceSchema},
+    resource::{AttributeReference, ResourceAttributes, ResourceId},
+    schema::{AttributeType, ProviderSchema, ResourceSchema},
 };
 
 use crate::structs::{
@@ -168,8 +167,13 @@ pub(crate) fn validate_config<'v>(
     config: DictRef<'v>,
     schema: &ResourceSchema,
     heap: Heap<'v>,
-) -> anyhow::Result<(ResourceAttributes, BTreeSet<String>, Vec<AttributeReference>)> {
-    let (attributes, sensitive_attributes, attribute_references, errors) = collect_config_errors(config, schema, heap);
+) -> anyhow::Result<(
+    ResourceAttributes,
+    BTreeSet<String>,
+    Vec<AttributeReference>,
+)> {
+    let (attributes, sensitive_attributes, attribute_references, errors) =
+        collect_config_errors(config, schema, heap);
     if let Some(error) = errors.into_iter().next() {
         bail!("{error}");
     }
@@ -180,7 +184,12 @@ pub(crate) fn collect_config_errors<'v>(
     config: DictRef<'v>,
     schema: &ResourceSchema,
     heap: Heap<'v>,
-) -> (ResourceAttributes, BTreeSet<String>, Vec<AttributeReference>, Vec<String>) {
+) -> (
+    ResourceAttributes,
+    BTreeSet<String>,
+    Vec<AttributeReference>,
+    Vec<String>,
+) {
     let mut attributes = ResourceAttributes::new();
     let mut attribute_references = Vec::new();
     let mut sensitive_attributes = BTreeSet::new();
@@ -218,7 +227,7 @@ pub(crate) fn collect_config_errors<'v>(
         if sensitive {
             sensitive_attributes.insert(key.to_owned());
         }
-        
+
         if let Some(data_value) = value.downcast_ref::<DataValue>() {
             if let DataValueKind::Resource {
                 address,
@@ -258,7 +267,12 @@ pub(crate) fn collect_config_errors<'v>(
         }
     }
 
-    (attributes, sensitive_attributes, attribute_references, errors)
+    (
+        attributes,
+        sensitive_attributes,
+        attribute_references,
+        errors,
+    )
 }
 
 pub(crate) fn contains_sensitive_value<'v>(
@@ -398,4 +412,42 @@ pub(crate) fn diagnostic_from_error(
         severity: DiagnosticSeverity::Error,
         message: located.map_or_else(|| error.to_string(), |located| located.message.clone()),
     }
+}
+
+pub fn is_relative_within_root(path: &Path) -> bool {
+    !path.is_absolute()
+        && !path.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+}
+
+pub fn resolve_path(root: &Path, path: &Path) -> Result<PathBuf> {
+    if !is_relative_within_root(path) {
+        bail!(
+            "Starlark module path `{}` must stay within the project root",
+            path.display()
+        );
+    }
+
+    let resolved = fs::canonicalize(root.join(path))
+        .with_context(|| format!("failed to resolve Starlark module `{}`", path.display()))?;
+
+    if !resolved.starts_with(root) {
+        bail!(
+            "Starlark module path `{}` must stay within the project root",
+            path.display()
+        );
+    }
+
+    Ok(resolved)
+}
+
+pub fn display_module_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
 }

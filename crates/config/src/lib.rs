@@ -1,3 +1,4 @@
+
 use anyhow::{Context, Result, anyhow, bail};
 use starlark::{
     environment::{FrozenModule, Globals, GlobalsBuilder, Module},
@@ -13,7 +14,8 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
 };
 use strata_core::{
     resource::{ResourceAttributes, ResourceDefinition, ResourceId, ResourceType},
@@ -22,13 +24,10 @@ use strata_core::{
 
 use crate::{
     structs::{
-        DataValue, DataValueKind, DiagnosticSeverity, LocatedStarlarkError, ProviderContext,
-        SensitiveString, SourceRange, ValidationDiagnostic,
-    },
-    utils::{
-        collect_config_errors, diagnostic_from_error, diagnostic_from_eval, find_provider_by_name,
-        find_provider_for_data_source, find_provider_for_resource, provider_context,
-        read_environment, record_or_return_error, validate_config,
+        DataValue, DataValueKind, DataValueState, DiagnosticSeverity, LocatedStarlarkError,
+        ProviderContext, SensitiveString, SourceRange, ValidationDiagnostic,
+    }, utils::{
+        collect_config_errors, diagnostic_from_error, diagnostic_from_eval, display_module_path, find_provider_by_name, find_provider_for_data_source, find_provider_for_resource, is_relative_within_root, provider_context, read_environment, record_or_return_error, resolve_path, validate_config,
     },
 };
 
@@ -43,6 +42,7 @@ impl<'v> StarlarkValue<'v> for SensitiveString {
         } else {
             rhs.downcast_ref::<Self>()?.0.clone()
         };
+
         Some(Ok(heap.alloc(Self(format!("{}{rhs}", self.0)))))
     }
 
@@ -64,47 +64,80 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<NoneType> {
         let context = provider_context(eval)?;
+
         let result = (|| -> anyhow::Result<()> {
             let provider = find_provider_for_data_source(context.providers, &ty)?;
+            let schema = &provider.data_source_schemas[&ty];
+
             let (attributes, sensitive_attributes, attribute_references) =
-                validate_config(config, &provider.data_source_schemas[&ty], eval.heap())?;
+                validate_config(config, schema, eval.heap())?;
+
             let dependencies = utils::parse_dependencies(depends_on)?;
-            let address = format!("{ty}.{name}");
+            let address = format!("{}.{name}", &ty);
+
+            let owned_ty: String = ty.clone();
+
             let definition = ResourceDefinition {
                 address: ResourceId(address.clone()),
-                resource_type: ResourceType(ty),
+                resource_type: ResourceType(owned_ty),
                 attributes,
                 attribute_references,
                 create_before_destroy: false,
-                recreate: false, // data sources dont need to be recreated imo... might change in the future.
+                recreate: false,
                 depends_on: dependencies,
                 sensitive_attributes,
             };
+
             let mut sources = context
                 .data_sources
                 .try_borrow_mut()
                 .map_err(|_| anyhow!("Data source registry is already borrowed."))?;
-            if sources.insert(address.clone(), definition).is_some() {
+
+            if sources.contains_key(&address) {
                 bail!("Duplicate data source address `{address}`.");
             }
-            context.known_data_sources.borrow_mut().insert(address);
+
+            sources.insert(address.clone(), definition);
+            drop(sources);
+
+            context.known_data_sources.borrow_mut().insert(address.clone());
+
+            context
+                .declared_data_sources
+                .write()
+                .map_err(|_| anyhow!("Declared data source registry is poisoned."))?
+                .insert(address.clone());
+
+            tracing::debug!(
+                address = %address,
+                "Registered data source"
+            );
+
             Ok(())
         })();
+
+        if let Err(error) = &result {
+            tracing::warn!(
+                data_source_type = %ty,
+                name = %name,
+                error = %error,
+                "Failed to register data source"
+            );
+        }
+
         record_or_return_error(eval, context.diagnostics, result)
     }
 
     fn provider<'v>(
         #[starlark(require = pos)] name: String,
         #[starlark(require = pos)] config: DictRef<'v>,
-
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<NoneType> {
         let context = provider_context(eval)?;
+
         let result = (|| -> anyhow::Result<()> {
-            // Resolve the provider by exact key or short name.
             let provider_name = find_provider_by_name(context.providers, &name)?;
 
-            // Convert the Starlark dictionary into a JSON object.
             let mut values = serde_json::Map::new();
 
             for (key, value) in config.iter() {
@@ -124,8 +157,8 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
             }
 
             let config = serde_json::Value::Object(values);
+            let attribute_count = config.as_object().map_or(0, |values| values.len());
 
-            // Register the configuration.
             let mut configs = context
                 .provider_configs
                 .try_borrow_mut()
@@ -135,10 +168,24 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
                 bail!("Provider `{provider_name}` is already configured.");
             }
 
-            configs.insert(provider_name, config);
+            configs.insert(provider_name.clone(), config);
+
+            tracing::debug!(
+                provider = %provider_name,
+                attributes = attribute_count,
+                "Registered provider configuration"
+            );
 
             Ok(())
         })();
+
+        if let Err(error) = &result {
+            tracing::warn!(
+                provider = %name,
+                error = %error,
+                "Failed to register provider configuration"
+            );
+        }
 
         record_or_return_error(eval, context.diagnostics, result)
     }
@@ -157,31 +204,49 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
         let result = (|| -> anyhow::Result<()> {
             let provider = find_provider_for_resource(context.providers, &ty)?;
             let schema = &provider.resource_schemas[&ty];
-            let (attributes, sensitive_attributes, attribute_references) = if context.collect_only {
-                (ResourceAttributes::new(), BTreeSet::new(), Vec::new())
-            } else if context.diagnostics.is_some() {
-                let (attributes, sensitive_attributes, attribute_references, errors) =
-                    collect_config_errors(config, schema, eval.heap());
-                if !errors.is_empty() {
-                    if let Some(diagnostics) = context.diagnostics {
-                        diagnostics
-                            .borrow_mut()
-                            .extend(errors.into_iter().map(|message| {
-                                diagnostic_from_eval(eval, DiagnosticSeverity::Error, message)
-                            }));
+
+            let (attributes, sensitive_attributes, attribute_references) =
+                if context.collect_only {
+                    (ResourceAttributes::new(), BTreeSet::new(), Vec::new())
+                } else if context.diagnostics.is_some() {
+                    let (attributes, sensitive_attributes, attribute_references, errors) =
+                        collect_config_errors(config, schema, eval.heap());
+
+                    if !errors.is_empty() {
+                        if let Some(diagnostics) = context.diagnostics {
+                            diagnostics.borrow_mut().extend(errors.into_iter().map(
+                                |message| {
+                                    diagnostic_from_eval(
+                                        eval,
+                                        DiagnosticSeverity::Error,
+                                        message,
+                                    )
+                                },
+                            ));
+                        }
+
+                        tracing::debug!(
+                            resource_type = %ty,
+                            name = %name,
+                            "Skipped resource registration due to configuration errors"
+                        );
+
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-                (attributes, sensitive_attributes, attribute_references)
-            } else {
-                validate_config(config, schema, eval.heap())?
-            };
-            let address = format!("{ty}.{name}");
+
+                    (attributes, sensitive_attributes, attribute_references)
+                } else {
+                    validate_config(config, schema, eval.heap())?
+                };
+
+            let address = format!("{}.{name}", &ty);
+
             let depends_on = if depends_on.is_none() {
                 Vec::new()
             } else {
                 let list = ListRef::from_value(depends_on)
                     .ok_or_else(|| anyhow!("`depends_on` must be a list of resource addresses."))?;
+
                 list.iter()
                     .map(|value| {
                         value
@@ -193,9 +258,14 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
                     })
                     .collect::<anyhow::Result<Vec<_>>>()?
             };
+
+            let dependency_count = depends_on.len();
+
+            let owned_ty: String = ty.clone();
+
             let definition = ResourceDefinition {
                 address: ResourceId(address.clone()),
-                resource_type: ResourceType(ty),
+                resource_type: ResourceType(owned_ty),
                 attributes,
                 attribute_references,
                 create_before_destroy,
@@ -208,12 +278,39 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
                 .resources
                 .try_borrow_mut()
                 .map_err(|_| anyhow!("Resource registry is already mutably borrowed."))?;
+
             if resources.contains_key(&address) {
                 bail!("Duplicate resource address `{address}`.");
             }
-            resources.insert(address, definition);
+
+            resources.insert(address.clone(), definition);
+            drop(resources);
+
+            context
+                .declared_resources
+                .write()
+                .map_err(|_| anyhow!("Declared resource registry is poisoned."))?
+                .insert(address.clone());
+
+            tracing::debug!(
+                address = %address,
+                create_before_destroy,
+                recreate,
+                dependencies = dependency_count,
+                "Registered resource"
+            );
+
             Ok(())
         })();
+
+        if let Err(error) = &result {
+            tracing::warn!(
+                resource_type = %ty,
+                name = %name,
+                error = %error,
+                "Failed to register resource"
+            );
+        }
 
         record_or_return_error(eval, context.diagnostics, result)
     }
@@ -234,7 +331,6 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
 
             let destination = context.root.join(relative);
 
-            // Check the nearest existing ancestor to prevent symlink escapes.
             let mut ancestor = destination.as_path();
 
             while !ancestor.exists() {
@@ -259,10 +355,26 @@ fn strata_globals(builder: &mut GlobalsBuilder) {
                 bail!("Generated file `{path}` is already declared.");
             }
 
+            let content_length = content.len();
+
             files.insert(relative.to_path_buf(), content);
+
+            tracing::debug!(
+                path = %path,
+                content_bytes = content_length,
+                "Registered generated file"
+            );
 
             Ok(())
         })();
+
+        if let Err(error) = &result {
+            tracing::warn!(
+                path = %path,
+                error = %error,
+                "Failed to register generated file"
+            );
+        }
 
         record_or_return_error(eval, context.diagnostics, result)
     }
@@ -315,6 +427,8 @@ pub struct StarlarkEngine {
     collect_only: std::cell::Cell<bool>,
     provider_configs: RefCell<BTreeMap<String, serde_json::Value>>,
     generated_files: RefCell<BTreeMap<PathBuf, String>>,
+    declared_resources: Arc<RwLock<BTreeSet<String>>>,
+    declared_data_sources: Arc<RwLock<BTreeSet<String>>>,
 }
 
 impl StarlarkEngine {
@@ -332,15 +446,23 @@ impl StarlarkEngine {
     pub fn with_providers(providers: BTreeMap<String, ProviderSchema>) -> Self {
         Self::with_root_and_providers(".", providers)
     }
-    
+
     /// Creates an engine rooted at `root` and registers Strata's built-in Starlark globals.
     pub fn with_root_and_providers(
         root: impl Into<PathBuf>,
         providers: BTreeMap<String, ProviderSchema>,
     ) -> Self {
         let globals = GlobalsBuilder::standard().with(strata_globals).build();
+        let root = root.into();
+
+        tracing::debug!(
+            root = %root.display(),
+            providers = providers.len(),
+            "Initialized Starlark engine"
+        );
+
         Self {
-            root: root.into(),
+            root,
             globals,
             providers,
             generated_files: RefCell::new(BTreeMap::new()),
@@ -351,11 +473,19 @@ impl StarlarkEngine {
             data_source_results: RefCell::new(BTreeMap::new()),
             resource_results: RefCell::new(BTreeMap::new()),
             collect_only: std::cell::Cell::new(false),
+            declared_data_sources: Arc::new(RwLock::new(BTreeSet::new())),
+            declared_resources: Arc::new(RwLock::new(BTreeSet::new())),
         }
     }
-    
+
     pub fn set_resource_results(&self, results: BTreeMap<String, serde_json::Value>) {
+        let count = results.len();
         *self.resource_results.borrow_mut() = results;
+
+        tracing::debug!(
+            results = count,
+            "Updated resource results"
+        );
     }
 
     /// Returns a snapshot of all resources registered by the last evaluation.
@@ -370,16 +500,34 @@ impl StarlarkEngine {
     /// Collects data-source declarations without requiring resolved results.
     #[tracing::instrument(level = "debug", skip(self))]
     pub fn collect_data_sources(&self) -> Result<()> {
-        self.known_data_sources.borrow_mut().clear();
-        self.collect_only.set(true);
+        tracing::debug!("Starting data-source collection");
 
+        let previous = self.collect_only.replace(true);
         let result = self.parse().map(|_| ());
+        self.collect_only.set(previous);
 
-        self.collect_only.set(false);
+        match &result {
+            Ok(()) => tracing::debug!(
+                data_sources = self.known_data_sources.borrow().len(),
+                "Completed data-source collection"
+            ),
+            Err(error) => tracing::warn!(
+                error = %error,
+                "Data-source collection failed"
+            ),
+        }
+
         result
     }
+
     pub fn set_data_source_results(&self, results: BTreeMap<String, serde_json::Value>) {
+        let count = results.len();
         *self.data_source_results.borrow_mut() = results;
+
+        tracing::debug!(
+            results = count,
+            "Updated data-source results"
+        );
     }
 
     /// Parses and evaluates `main.strata` under the project root.
@@ -387,11 +535,40 @@ impl StarlarkEngine {
         self.parse_file("main.strata")
     }
 
-    fn reset_state(&self) {
+    fn reset_state(&self) -> Result<()> {
+        let mut declared_resources = self
+            .declared_resources
+            .write()
+            .map_err(|_| anyhow!("Declared resource registry is poisoned."))?;
+
+        let mut declared_data_sources = self
+            .declared_data_sources
+            .write()
+            .map_err(|_| anyhow!("Declared data source registry is poisoned."))?;
+
+        let previous_resources = self.resources.borrow().len();
+        let previous_data_sources = self.data_sources.borrow().len();
+        let previous_providers = self.provider_configs.borrow().len();
+        let previous_files = self.generated_files.borrow().len();
+
         self.resources.borrow_mut().clear();
         self.data_sources.borrow_mut().clear();
+        self.known_data_sources.borrow_mut().clear();
         self.provider_configs.borrow_mut().clear();
         self.generated_files.borrow_mut().clear();
+
+        declared_resources.clear();
+        declared_data_sources.clear();
+
+        tracing::debug!(
+            previous_resources,
+            previous_data_sources,
+            previous_providers,
+            previous_generated_files = previous_files,
+            "Reset Starlark evaluation state"
+        );
+
+        Ok(())
     }
 
     pub fn provider_configurations(&self) -> BTreeMap<String, serde_json::Value> {
@@ -407,10 +584,19 @@ impl StarlarkEngine {
     pub fn parse_file(&self, path: impl AsRef<Path>) -> Result<FrozenModule> {
         let root = fs::canonicalize(&self.root)
             .with_context(|| format!("failed to resolve project root `{}`", self.root.display()))?;
+
         let entry = resolve_path(&root, path.as_ref())?;
-        self.reset_state();
+
+        tracing::info!(
+            entry = %display_module_path(&root, &entry),
+            "Starting Starlark evaluation"
+        );
+
+        self.reset_state()?;
+
         let data_source_results = self.data_source_results.borrow();
         let resource_results = self.resource_results.borrow();
+
         let context = ProviderContext {
             root: &root,
             providers: &self.providers,
@@ -422,23 +608,41 @@ impl StarlarkEngine {
             collect_only: self.collect_only.get(),
             provider_configs: &self.provider_configs,
             generated_files: &self.generated_files,
+            declared_data_sources: Arc::clone(&self.declared_data_sources),
+            declared_resources: Arc::clone(&self.declared_resources),
             diagnostics: None,
         };
 
-        let module = self.evaluate_module(
+        let result = self.evaluate_module(
             &root,
             &entry,
             &context,
             &mut Vec::new(),
             &mut HashMap::new(),
             None,
-        )?;
-        tracing::debug!(
+        );
+
+        let module = match result {
+            Ok(module) => module,
+            Err(error) => {
+                tracing::error!(
+                    entry = %display_module_path(&root, &entry),
+                    error = %error,
+                    "Starlark evaluation failed"
+                );
+
+                return Err(error);
+            }
+        };
+
+        tracing::info!(
             resources = self.resources.borrow().len(),
+            data_sources = self.data_sources.borrow().len(),
             provider_configs = self.provider_configs.borrow().len(),
             generated_files = self.generated_files.borrow().len(),
-            "Parsed Starlark configuration"
+            "Completed Starlark evaluation"
         );
+
         Ok(module)
     }
 
@@ -465,9 +669,16 @@ impl StarlarkEngine {
         sources: &[(PathBuf, String)],
     ) -> Vec<ValidationDiagnostic> {
         let mut diagnostics = Vec::new();
+
         let root = match fs::canonicalize(&self.root) {
             Ok(root) => root,
             Err(error) => {
+                tracing::error!(
+                    root = %self.root.display(),
+                    error = %error,
+                    "Failed to resolve project root during analysis"
+                );
+
                 diagnostics.push(ValidationDiagnostic {
                     file: path.as_ref().to_path_buf(),
                     range: SourceRange::default(),
@@ -477,25 +688,51 @@ impl StarlarkEngine {
                         self.root.display()
                     ),
                 });
+
                 return diagnostics;
             }
         };
+
         let entry = match resolve_path(&root, path.as_ref()) {
             Ok(entry) => entry,
             Err(error) => {
+                tracing::warn!(
+                    entry = %path.as_ref().display(),
+                    error = %error,
+                    "Invalid Starlark analysis entry"
+                );
+
                 diagnostics.push(ValidationDiagnostic {
                     file: path.as_ref().to_path_buf(),
                     range: SourceRange::default(),
                     severity: DiagnosticSeverity::Error,
                     message: error.to_string(),
                 });
+
                 return diagnostics;
             }
         };
-        self.reset_state();
+
+        if let Err(error) = self.reset_state() {
+            tracing::error!(
+                error = %error,
+                "Failed to reset engine state before analysis"
+            );
+
+            diagnostics.push(ValidationDiagnostic {
+                file: path.as_ref().to_path_buf(),
+                range: SourceRange::default(),
+                severity: DiagnosticSeverity::Error,
+                message: error.to_string(),
+            });
+
+            return diagnostics;
+        }
+
         let data_source_results = self.data_source_results.borrow();
         let resource_results = self.resource_results.borrow();
         let collector = RefCell::new(Vec::new());
+
         let context = ProviderContext {
             root: &root,
             providers: &self.providers,
@@ -507,24 +744,49 @@ impl StarlarkEngine {
             collect_only: self.collect_only.get(),
             provider_configs: &self.provider_configs,
             generated_files: &self.generated_files,
+            declared_data_sources: Arc::clone(&self.declared_data_sources),
+            declared_resources: Arc::clone(&self.declared_resources),
             diagnostics: Some(&collector),
         };
+
         let mut overrides = BTreeMap::new();
+
         for (file, source) in sources {
             match resolve_path(&root, file) {
                 Ok(file) => {
+                    tracing::trace!(
+                        file = %display_module_path(&root, &file),
+                        "Registered in-memory source override"
+                    );
+
                     overrides.insert(file, source.clone());
                 }
-                Err(error) => diagnostics.push(ValidationDiagnostic {
-                    file: file.clone(),
-                    range: SourceRange::default(),
-                    severity: DiagnosticSeverity::Error,
-                    message: error.to_string(),
-                }),
+                Err(error) => {
+                    tracing::warn!(
+                        file = %file.display(),
+                        error = %error,
+                        "Rejected source override"
+                    );
+
+                    diagnostics.push(ValidationDiagnostic {
+                        file: file.clone(),
+                        range: SourceRange::default(),
+                        severity: DiagnosticSeverity::Error,
+                        message: error.to_string(),
+                    });
+                }
             }
         }
+
+        tracing::debug!(
+            entry = %display_module_path(&root, &entry),
+            overrides = overrides.len(),
+            "Starting Starlark configuration analysis"
+        );
+
         let mut active = Vec::new();
         let mut cache = HashMap::new();
+
         if let Err(error) = self.evaluate_module(
             &root,
             &entry,
@@ -533,14 +795,36 @@ impl StarlarkEngine {
             &mut cache,
             Some(&overrides),
         ) {
+            tracing::warn!(
+                entry = %display_module_path(&root, &entry),
+                error = %error,
+                "Starlark analysis evaluation failed"
+            );
+
             diagnostics.push(diagnostic_from_error(&error, path.as_ref()));
         }
+
         diagnostics.extend(collector.into_inner());
-        tracing::debug!(
+
+        let error_count = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+            .count();
+
+        let warning_count = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == DiagnosticSeverity::Warning)
+            .count();
+
+        tracing::info!(
             diagnostics = diagnostics.len(),
+            errors = error_count,
+            warnings = warning_count,
             resources = self.resources.borrow().len(),
+            data_sources = self.data_sources.borrow().len(),
             "Completed Starlark configuration analysis"
         );
+
         diagnostics
     }
 
@@ -553,8 +837,14 @@ impl StarlarkEngine {
         cache: &mut HashMap<PathBuf, FrozenModule>,
         overrides: Option<&BTreeMap<PathBuf, String>>,
     ) -> Result<FrozenModule> {
+        let display_path = display_module_path(root, path);
+
         if let Some(module) = cache.get(path) {
-            tracing::trace!(module = %display_module_path(root, path), "Starlark module cache hit");
+            tracing::trace!(
+                module = %display_path,
+                "Starlark module cache hit"
+            );
+
             return Ok(module.clone());
         }
 
@@ -563,18 +853,53 @@ impl StarlarkEngine {
                 .iter()
                 .map(|path| display_module_path(root, path))
                 .collect::<Vec<_>>();
-            cycle.push(display_module_path(root, path));
+
+            cycle.push(display_path.clone());
+
             let cycle_display = cycle.join(" -> ");
-            tracing::warn!(cycle = %cycle_display, "Detected cyclic Starlark module load");
+
+            tracing::warn!(
+                module = %display_path,
+                cycle = %cycle_display,
+                "Detected cyclic Starlark module load"
+            );
+
             bail!("cyclic Starlark module load: {cycle_display}");
         }
 
+        tracing::trace!(
+            module = %display_path,
+            depth = active.len(),
+            "Loading Starlark module"
+        );
+
         active.push(path.to_path_buf());
+
         let result = self.evaluate_module_inner(root, path, context, active, cache, overrides);
+
         active.pop();
 
-        let module = result?;
+        let module = match result {
+            Ok(module) => module,
+            Err(error) => {
+                tracing::debug!(
+                    module = %display_path,
+                    error = %error,
+                    "Failed to evaluate Starlark module"
+                );
+
+                return Err(error);
+            }
+        };
+
         cache.insert(path.to_path_buf(), module.clone());
+
+        tracing::trace!(
+            module = %display_path,
+            cached_modules = cache.len(),
+            "Cached Starlark module"
+        );
+
         Ok(module)
     }
 
@@ -588,38 +913,74 @@ impl StarlarkEngine {
         overrides: Option<&BTreeMap<PathBuf, String>>,
     ) -> Result<FrozenModule> {
         let source = match overrides.and_then(|overrides| overrides.get(path)) {
-            Some(source) => source.clone(),
+            Some(source) => {
+                tracing::trace!(
+                    module = %display_module_path(root, path),
+                    "Using in-memory Starlark source"
+                );
+
+                source.clone()
+            }
             None => fs::read_to_string(path)
                 .with_context(|| format!("failed to read Starlark module `{}`", path.display()))?,
         };
+
         let display_path = display_module_path(root, path);
-        tracing::trace!(module = %display_path, "Evaluating Starlark module");
+
+        tracing::trace!(
+            module = %display_path,
+            source_bytes = source.len(),
+            "Parsing Starlark module"
+        );
+
         let ast = AstModule::parse(&display_path, source, &Dialect::Standard)
             .map_err(|error| anyhow::Error::new(LocatedStarlarkError::new(error)))?;
 
         let mut modules = Vec::new();
+
         for load in ast.loads() {
+            tracing::trace!(
+                module = %display_path,
+                dependency = %load.module_id,
+                "Resolving Starlark load"
+            );
+
             let loaded_path = resolve_path(root, Path::new(load.module_id)).map_err(|error| {
                 if context.diagnostics.is_some() {
-                    anyhow::Error::new(LocatedStarlarkError::at_span(&load.span, error.to_string()))
+                    anyhow::Error::new(LocatedStarlarkError::at_span(
+                        &load.span,
+                        error.to_string(),
+                    ))
                 } else {
                     error
                 }
             })?;
+
             let loaded_module =
                 self.evaluate_module(root, &loaded_path, context, active, cache, overrides)?;
+
             modules.push((load.module_id.to_owned(), loaded_module));
         }
+
+        let dependency_count = modules.len();
 
         let modules = modules
             .iter()
             .map(|(name, module)| (name.as_str(), module))
             .collect();
+
         let loader = ReturnFileLoader { modules: &modules };
+
+        tracing::trace!(
+            module = %display_path,
+            dependencies = dependency_count,
+            "Evaluating Starlark module"
+        );
 
         Module::with_temp_heap(|module| -> starlark::Result<FrozenModule> {
             let heap = module.heap();
             let mut schema_types = BTreeMap::<String, Vec<String>>::new();
+
             for provider in context.providers.values() {
                 for (ty, schema) in &provider.resource_schemas {
                     schema_types
@@ -633,13 +994,7 @@ impl StarlarkEngine {
                         .or_insert_with(|| schema.attributes.keys().cloned().collect());
                 }
             }
-            let declared_data_sources = context.known_data_sources.borrow().clone();
-            let declared_resources = context
-                .resources
-                .borrow()
-                .keys()
-                .cloned()
-                .collect::<BTreeSet<String>>();
+
             let data_source_results: BTreeMap<String, String> = context
                 .data_source_results
                 .iter()
@@ -652,16 +1007,42 @@ impl StarlarkEngine {
                 .map(|(key, value)| (key.clone(), value.to_string()))
                 .collect();
 
+            let declared_resource_count = context
+                .declared_resources
+                .read()
+                .map(|registry| registry.len())
+                .unwrap_or_default();
+
+            let declared_data_source_count = context
+                .declared_data_sources
+                .read()
+                .map(|registry| registry.len())
+                .unwrap_or_default();
+
+            tracing::trace!(
+                module = %display_path,
+                schema_types = schema_types.len(),
+                declared_resources = declared_resource_count,
+                declared_data_sources = declared_data_source_count,
+                resource_results = resource_results.len(),
+                data_source_results = data_source_results.len(),
+                "Prepared Starlark evaluation context"
+            );
+
+            let state = Arc::new(DataValueState {
+                schema_types: schema_types.clone(),
+                declared_data_sources: Arc::clone(&context.declared_data_sources),
+                declared_resources: Arc::clone(&context.declared_resources),
+                data_source_results,
+                resource_results,
+                collect_only: context.collect_only,
+            });
+
             for ty in schema_types.keys() {
                 module.set(
                     ty,
                     heap.alloc(DataValue {
-                        schema_types: schema_types.clone(),
-                        declared_data_sources: declared_data_sources.clone(),
-                        declared_resources: declared_resources.clone(),
-                        data_source_results: data_source_results.clone(),
-                        resource_results: resource_results.clone(),
-                        collect_only: context.collect_only,
+                        state: Arc::clone(&state),
                         kind: DataValueKind::Type(ty.clone()),
                     }),
                 );
@@ -669,8 +1050,10 @@ impl StarlarkEngine {
 
             {
                 let mut evaluator = Evaluator::new(&module);
+
                 evaluator.set_loader(&loader);
                 evaluator.extra = Some(context);
+
                 evaluator.eval_module(ast, &self.globals)?;
             }
 
@@ -685,43 +1068,6 @@ impl Default for StarlarkEngine {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn is_relative_within_root(path: &Path) -> bool {
-    !path.is_absolute()
-        && !path.components().any(|component| {
-            matches!(
-                component,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-}
-
-fn resolve_path(root: &Path, path: &Path) -> Result<PathBuf> {
-    if !is_relative_within_root(path) {
-        bail!(
-            "Starlark module path `{}` must stay within the project root",
-            path.display()
-        );
-    }
-
-    let resolved = fs::canonicalize(root.join(path))
-        .with_context(|| format!("failed to resolve Starlark module `{}`", path.display()))?;
-    if !resolved.starts_with(root) {
-        bail!(
-            "Starlark module path `{}` must stay within the project root",
-            path.display()
-        );
-    }
-
-    Ok(resolved)
-}
-
-fn display_module_path(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .into_owned()
 }
 
 #[cfg(test)]

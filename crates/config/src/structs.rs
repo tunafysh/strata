@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
+    sync::{Arc, RwLock},
 };
 
 use allocative::Allocative;
@@ -59,6 +60,8 @@ pub(crate) struct ProviderContext<'a> {
     pub(crate) provider_configs: &'a RefCell<BTreeMap<String, serde_json::Value>>,
     pub(crate) generated_files: &'a RefCell<BTreeMap<PathBuf, String>>,
     pub(crate) diagnostics: Option<&'a RefCell<Vec<ValidationDiagnostic>>>,
+    pub(crate) declared_resources: Arc<RwLock<BTreeSet<String>>>,
+    pub(crate) declared_data_sources: Arc<RwLock<BTreeSet<String>>>,
 }
 
 #[derive(Allocative, ProvidesStaticType, Serialize)]
@@ -77,14 +80,19 @@ impl fmt::Display for SensitiveString {
     }
 }
 
+#[derive(Allocative, Serialize)]
+pub struct DataValueState {
+    pub schema_types: BTreeMap<String, Vec<String>>,
+    pub declared_data_sources: Arc<RwLock<BTreeSet<String>>>,
+    pub declared_resources: Arc<RwLock<BTreeSet<String>>>,
+    pub data_source_results: BTreeMap<String, String>,
+    pub resource_results: BTreeMap<String, String>,
+    pub collect_only: bool,
+}
+
 #[derive(Allocative, ProvidesStaticType, Serialize)]
 pub struct DataValue {
-    pub(crate) schema_types: BTreeMap<String, Vec<String>>,
-    pub(crate) declared_data_sources: BTreeSet<String>,
-    pub(crate) data_source_results: BTreeMap<String, String>,
-    pub(crate) resource_results: BTreeMap<String, String>,
-    pub(crate) declared_resources: BTreeSet<String>,
-    pub(crate) collect_only: bool,
+    pub(crate) state: Arc<DataValueState>,
     pub(crate) kind: DataValueKind,
 }
 
@@ -129,52 +137,54 @@ impl<'v> StarlarkValue<'v> for DataValue {
         })?;
         match &self.kind {
             DataValueKind::Root => {
-                if !self.schema_types.contains_key(key) {
+                if !self.state.schema_types.contains_key(key) {
                     return Err(starlark::Error::new_other(anyhow!(
                         "Unknown data source type `{key}`."
                     )));
                 }
+
                 Ok(heap.alloc(DataValue {
-                    schema_types: self.schema_types.clone(),
-                    declared_data_sources: self.declared_data_sources.clone(),
-                    declared_resources: self.declared_resources.clone(),
-                    data_source_results: self.data_source_results.clone(),
-                    resource_results: self.resource_results.clone(),
-                    collect_only: self.collect_only,
+                    state: Arc::clone(&self.state),
                     kind: DataValueKind::Type(key.to_owned()),
                 }))
             }
             DataValueKind::Type(ty) => {
                 let address = format!("{ty}.{key}");
+                let state = &self.state;
+                let declared_resources = self.state.declared_resources.read().map_err(|e| {
+                    starlark::Error::new_other(anyhow!("Failed to read declared resources: {e}"))
+                })?;
+
+                let is_declared = declared_resources.contains(&address);
+                let declared_data_sources =
+                    self.state.declared_data_sources.read().map_err(|e| {
+                        starlark::Error::new_other(anyhow!(
+                            "Failed to read declared data sources: {e}"
+                        ))
+                    })?;
                 eprintln!(
                     "DEBUG: address={address}, collect_only={}, declared={}",
-                    self.collect_only,
-                    self.declared_resources.contains(&address)
+                    state.collect_only, is_declared
                 );
-                let results = if self.declared_resources.contains(&address) {
-                    &self.resource_results
+                let results = if is_declared {
+                    &state.resource_results
                 } else {
-                    &self.data_source_results
+                    &state.data_source_results
                 };
 
                 let Some(json) = results.get(&address) else {
-                    if self.collect_only && self.declared_resources.contains(&address) {
+                    if is_declared {
                         return Ok(heap.alloc(DataValue {
-                            schema_types: self.schema_types.clone(),
-                            declared_data_sources: self.declared_data_sources.clone(),
-                            declared_resources: self.declared_resources.clone(),
-                            data_source_results: self.data_source_results.clone(),
-                            resource_results: self.resource_results.clone(),
-                            collect_only: true,
+                            state: Arc::clone(&self.state),
                             kind: DataValueKind::Resource {
                                 address,
                                 attribute_path: Vec::new(),
                             },
                         }));
                     }
-                    let message = if self.declared_resources.contains(&address) {
+                    let message = if is_declared {
                         format!("Resource `{address}` is unresolved.")
-                    } else if self.declared_data_sources.contains(&address) {
+                    } else if declared_data_sources.contains(&address) {
                         format!("Data source `{address}` is unresolved.")
                     } else {
                         format!("Unknown instance name `{key}` for type `{ty}`.")
@@ -182,12 +192,7 @@ impl<'v> StarlarkValue<'v> for DataValue {
                     return Err(starlark::Error::new_other(anyhow!(message)));
                 };
                 Ok(heap.alloc(DataValue {
-                    schema_types: self.schema_types.clone(),
-                    declared_data_sources: self.declared_data_sources.clone(),
-                    declared_resources: self.declared_resources.clone(),
-                    data_source_results: self.data_source_results.clone(),
-                    resource_results: self.resource_results.clone(),
-                    collect_only: self.collect_only,
+                    state: Arc::clone(&self.state),
                     kind: DataValueKind::Attributes {
                         path: address,
                         json: json.clone(),
@@ -209,12 +214,7 @@ impl<'v> StarlarkValue<'v> for DataValue {
                 })?;
                 if value.is_object() {
                     return Ok(heap.alloc(DataValue {
-                        schema_types: self.schema_types.clone(),
-                        declared_data_sources: self.declared_data_sources.clone(),
-                        declared_resources: self.declared_resources.clone(),
-                        data_source_results: self.data_source_results.clone(),
-                        resource_results: self.resource_results.clone(),
-                        collect_only: self.collect_only,
+                        state: Arc::clone(&self.state),
                         kind: DataValueKind::Attributes {
                             path: format!("{path}.{key}"),
                             json: value.to_string(),
@@ -231,12 +231,7 @@ impl<'v> StarlarkValue<'v> for DataValue {
                 attribute_path.push(key.to_owned());
 
                 Ok(heap.alloc(DataValue {
-                    schema_types: self.schema_types.clone(),
-                    declared_data_sources: self.declared_data_sources.clone(),
-                    declared_resources: self.declared_resources.clone(),
-                    data_source_results: self.data_source_results.clone(),
-                    resource_results: self.resource_results.clone(),
-                    collect_only: self.collect_only,
+                    state: Arc::clone(&self.state),
                     kind: DataValueKind::Resource {
                         address: address.clone(),
                         attribute_path,
