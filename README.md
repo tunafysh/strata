@@ -178,10 +178,10 @@ data_source("local_file", "existing", {
 })
 ```
 
-Their values and created resources can be accessed through the `data` namespace.
-```python
-content = data["local_file"]["existing"]["content"]
+Data-source values use the same type-and-name attribute syntax as resource references:
 
+```python
+content = local_file.existing.content
 ```
 
 ## Providers

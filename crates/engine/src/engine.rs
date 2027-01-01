@@ -13,8 +13,8 @@ use strata_config::{
 use strata_core::{
     config::StrataConfiguration,
     resource::{
-        OperationInput, OperationOutput, ResourceDefinition, ResourceId, ResourceOperation,
-        ResourceState, ResourceType,
+        Definition, OperationInput, OperationOutput, ResourceDefinition, ResourceId,
+        ResourceOperation, ResourceState, ResourceType,
     },
     schema::ProviderSchema,
 };
@@ -233,8 +233,8 @@ impl Engine {
         self.config_engine.collect_data_sources()?;
         self.configure_providers().await?;
         self.resolve_data_sources().await?;
-        // Re-evaluate with provider results so data[type][name] expressions in resource configs
-        // are converted to their final JSON values. This is the same Starlark execution path.
+        // Re-evaluate with provider results so type.name.attribute expressions in
+        // resource configs are converted to their final JSON values.
         self.config_engine.parse()?;
         let definitions = self.config_engine.resource_definitions();
         tracing::debug!(resources = definitions.len(), "Parsed configuration");
@@ -276,6 +276,7 @@ impl Engine {
         while !pending.is_empty() {
             let ready = pending.iter().position(|source| {
                 source
+                    .definition
                     .depends_on
                     .iter()
                     .all(|dep| resolved.contains_key(&dep.0))
@@ -284,13 +285,13 @@ impl Engine {
                 bail!("data source dependency cycle or missing dependency detected");
             };
             let source = pending.remove(index);
-            let source_address = source.address.0.clone();
-            let source_type = source.resource_type.0.clone();
+            let source_address = source.definition.address.0.clone();
+            let source_type = source.definition.resource_type.0.clone();
             let provider_name = provider_for_data_source_type(
                 self.providers
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("providers were not loaded"))?,
-                &source.resource_type,
+                &source.definition.resource_type,
             )?;
             tracing::debug!(
                 data_source = %source_address,
@@ -311,7 +312,7 @@ impl Engine {
                     .config_engine
                     .data_source_definitions()
                     .into_iter()
-                    .filter(|definition| !resolved.contains_key(&definition.address.0))
+                    .filter(|definition| !resolved.contains_key(&definition.definition.address.0))
                     .collect();
             }
         }
@@ -440,14 +441,16 @@ impl Engine {
             state_path,
         } = context;
         let restore_definition = ResourceDefinition {
-            address: current.address.clone(),
-            resource_type: current.resource_type.clone(),
-            attributes: current.attributes.clone(),
-            attribute_references: Vec::new(),
+            definition: Definition {
+                address: current.address.clone(),
+                resource_type: current.resource_type.clone(),
+                attributes: current.attributes.clone(),
+                attribute_references: Vec::new(),
+                depends_on: current.depends_on.clone(),
+                sensitive_attributes: current.sensitive_attributes.clone(),
+            },
             create_before_destroy: current.create_before_destroy,
             recreate: false,
-            depends_on: current.depends_on.clone(),
-            sensitive_attributes: current.sensitive_attributes.clone(),
         };
 
         // Destroy the existing instance.
@@ -706,25 +709,27 @@ impl Engine {
     ) -> Result<()> {
         let Some(definition) = desired
             .iter()
-            .find(|definition| definition.address == *resource_id)
+            .find(|definition| definition.definition.address == *resource_id)
         else {
             return Ok(());
         };
         let provider_label = self
             .providers
             .as_ref()
-            .and_then(|providers| provider_for_type(providers, &definition.resource_type).ok())
+            .and_then(|providers| {
+                provider_for_type(providers, &definition.definition.resource_type).ok()
+            })
             .map(|name| self.provider_label(&name));
         if let Some(state) = resources
             .iter_mut()
             .find(|state| state.address == *resource_id)
-            && (state.sensitive_attributes != definition.sensitive_attributes
-                || state.depends_on != definition.depends_on
+            && (state.sensitive_attributes != definition.definition.sensitive_attributes
+                || state.depends_on != definition.definition.depends_on
                 || state.create_before_destroy != definition.create_before_destroy
                 || (state.provider.is_none() && provider_label.is_some()))
         {
-            state.sensitive_attributes = definition.sensitive_attributes.clone();
-            state.depends_on = definition.depends_on.clone();
+            state.sensitive_attributes = definition.definition.sensitive_attributes.clone();
+            state.depends_on = definition.definition.depends_on.clone();
             state.create_before_destroy = definition.create_before_destroy;
             if state.provider.is_none() {
                 state.provider = provider_label;
@@ -808,13 +813,13 @@ impl Engine {
             .ok_or_else(|| anyhow::anyhow!("planned operation has no provider input"))?;
         let desired_metadata = match &input {
             OperationInput::Create { definition } => Some((
-                definition.sensitive_attributes.clone(),
-                definition.depends_on.clone(),
+                definition.definition.sensitive_attributes.clone(),
+                definition.definition.depends_on.clone(),
                 definition.create_before_destroy,
             )),
             OperationInput::Update { desired, .. } => Some((
-                desired.sensitive_attributes.clone(),
-                desired.depends_on.clone(),
+                desired.definition.sensitive_attributes.clone(),
+                desired.definition.depends_on.clone(),
                 desired.create_before_destroy,
             )),
             OperationInput::Delete { .. } | OperationInput::Read { .. } => None,
@@ -1262,8 +1267,8 @@ impl Engine {
         skip(self, current, desired),
         fields(
             provider = provider_name,
-            resource_id = %desired.address.0,
-            resource_type = %desired.resource_type.0
+            resource_id = %desired.definition.address.0,
+            resource_type = %desired.definition.resource_type.0
         )
     )]
     async fn provider_replacement_attributes(
@@ -1307,7 +1312,7 @@ impl Engine {
             let provider = provider_for_type(providers, &change.resource_type)?;
             let desired_definition = desired
                 .iter()
-                .find(|definition| definition.address == change.resource_id);
+                .find(|definition| definition.definition.address == change.resource_id);
             let current_state = resources
                 .iter()
                 .find(|state| state.address == change.resource_id);
@@ -1399,7 +1404,7 @@ impl Engine {
 
             let definition = desired
                 .iter()
-                .find(|definition| definition.address == change.resource_id)
+                .find(|definition| definition.definition.address == change.resource_id)
                 .cloned()
                 .ok_or_else(|| {
                     anyhow::anyhow!(
@@ -1544,8 +1549,8 @@ fn apply_desired_metadata(
     definition: &ResourceDefinition,
     provider_label: &str,
 ) {
-    state.sensitive_attributes = definition.sensitive_attributes.clone();
-    state.depends_on = definition.depends_on.clone();
+    state.sensitive_attributes = definition.definition.sensitive_attributes.clone();
+    state.depends_on = definition.definition.depends_on.clone();
     state.create_before_destroy = definition.create_before_destroy;
     state.provider = Some(provider_label.to_owned());
 }

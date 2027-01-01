@@ -729,4 +729,4 @@ Strata should remain understandable, maintainable, and predictable as it grows.
 
 Prefer a small implementation that is understood and tested over a sophisticated implementation that introduces unnecessary complexity.
 
-**Understand first. Change deliberately. Test thoroughly. Keep it simple.**
+**Understand first. Change deliberately. Test thoroughly. Keep it simple. Document implementations with detailed, meaningful comments and doctests that explain behavior, invariants, edge cases, and usage—not comments that merely restate what the code already says.**

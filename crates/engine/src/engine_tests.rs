@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use strata_core::resource::{ResourceId, ResourceType};
+use strata_core::resource::{DataSourceDefinition, ResourceId, ResourceType};
 
 static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
 type ProviderCalls = Arc<Mutex<Vec<(ResourceOperation, String)>>>;
@@ -52,7 +52,7 @@ struct MockProvider {
 impl ProviderOperations for MockProvider {
     fn read_data_source<'a>(
         &'a mut self,
-        definition: ResourceDefinition,
+        definition: DataSourceDefinition,
     ) -> Pin<Box<dyn Future<Output = Result<ResourceState>> + Send + 'a>> {
         Box::pin(async move {
             self.calls
@@ -60,8 +60,8 @@ impl ProviderOperations for MockProvider {
                 .unwrap()
                 .push((ResourceOperation::Read, definition.address.0.clone()));
             Ok(ResourceState {
-                address: definition.address,
-                resource_type: definition.resource_type,
+                address: definition.address.clone(),
+                resource_type: definition.resource_type.clone(),
                 attributes: serde_json::json!({"id": "from-data-source"})
                     .as_object()
                     .unwrap()
@@ -125,30 +125,30 @@ impl ProviderOperations for MockProvider {
 
             match (operation, input) {
                 (ResourceOperation::Create, OperationInput::Create { definition }) => {
-                    let mut attributes = definition.attributes;
+                    let mut attributes = definition.attributes.clone();
                     attributes.insert("provider_result".to_owned(), serde_json::json!("created"));
                     Ok(OperationOutput::Create(ResourceState {
-                        address: definition.address,
-                        resource_type: definition.resource_type,
+                        address: definition.address.clone(),
+                        resource_type: definition.resource_type.clone(),
                         attributes,
                         create_before_destroy: false,
                         provider: None,
                         depends_on: Vec::new(),
-                        sensitive_attributes: definition.sensitive_attributes,
+                        sensitive_attributes: definition.sensitive_attributes.clone(),
                         provider_metadata: Default::default(),
                     }))
                 }
                 (ResourceOperation::Update, OperationInput::Update { desired, .. }) => {
-                    let mut attributes = desired.attributes;
+                    let mut attributes = desired.attributes.clone();
                     attributes.insert("provider_result".to_owned(), serde_json::json!("updated"));
                     Ok(OperationOutput::Update(ResourceState {
-                        address: desired.address,
-                        resource_type: desired.resource_type,
+                        address: desired.address.clone(),
+                        resource_type: desired.resource_type.clone(),
                         attributes,
                         create_before_destroy: false,
                         provider: None,
                         depends_on: Vec::new(),
-                        sensitive_attributes: desired.sensitive_attributes,
+                        sensitive_attributes: desired.sensitive_attributes.clone(),
                         provider_metadata: Default::default(),
                     }))
                 }
@@ -249,7 +249,7 @@ async fn data_sources_resolve_before_resources_and_never_enter_state() {
     let (mut engine, calls) = apply_test_engine(
         &project,
         r#"data_source("lookup", "chosen", {})
-resource("thing", "created", {"value": data["lookup"]["chosen"]["id"]})"#,
+resource("thing", "created", {"value": lookup.chosen.id})"#,
         Vec::new(),
         None,
     );

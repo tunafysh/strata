@@ -64,28 +64,28 @@ pub(super) fn validate_state(
         }
     }
     for definition in desired {
-        if let Some(current_type) = addresses.get(definition.address.0.as_str())
-            && *current_type != &definition.resource_type
+        if let Some(current_type) = addresses.get(definition.definition.address.0.as_str())
+            && *current_type != &definition.definition.resource_type
         {
             bail!(
                 "resource `{}` has conflicting types in configuration and current state",
-                definition.address.0
+                definition.definition.address.0
             );
         }
-        for dependency in &definition.depends_on {
-            if dependency == &definition.address {
+        for dependency in &definition.definition.depends_on {
+            if dependency == &definition.definition.address {
                 bail!(
                     "resource `{}` cannot depend on itself",
-                    definition.address.0
+                    definition.definition.address.0
                 );
             }
             if !desired
                 .iter()
-                .any(|candidate| candidate.address == *dependency)
+                .any(|candidate| candidate.definition.address == *dependency)
             {
                 bail!(
                     "resource `{}` depends on unknown resource `{}`",
-                    definition.address.0,
+                    definition.definition.address.0,
                     dependency.0
                 );
             }
@@ -96,11 +96,12 @@ pub(super) fn validate_state(
             .iter()
             .map(|state| (&state.address, state.depends_on.as_slice())),
     )?;
-    dependency_order(
-        desired
-            .iter()
-            .map(|definition| (&definition.address, definition.depends_on.as_slice())),
-    )?;
+    dependency_order(desired.iter().map(|definition| {
+        (
+            &definition.definition.address,
+            definition.definition.depends_on.as_slice(),
+        )
+    }))?;
     Ok(())
 }
 

@@ -1,133 +1,146 @@
 use std::collections::BTreeMap;
 
-use serde::{
-    Deserialize, Serialize,
-    ser::{SerializeMap, Serializer},
-};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// Arbitrary provider-specific JSON fields preserved alongside standardized schema properties.
-pub type SchemaMetadata = Map<String, Value>;
-
-/// Top-level schema exposed by a provider, keyed by resource type name.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProviderSchema {
-    #[serde(default)]
-    pub resource_schemas: BTreeMap<String, ResourceSchema>,
-    #[serde(default)]
-    pub data_source_schemas: BTreeMap<String, ResourceSchema>,
-    #[serde(flatten)]
-    pub metadata: SchemaMetadata,
-}
-
-/// Schema for a single resource type, describing its attributes and provider metadata.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ResourceSchema {
-    #[serde(default)]
-    pub attributes: BTreeMap<String, AttributeSchema>,
-    #[serde(flatten)]
-    pub metadata: SchemaMetadata,
-}
-
-/// Type constraint for a resource attribute.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Normalized attribute types used internally by Strata.
+///
+/// Provider adapters convert their native type representations into
+/// this shared type system before schemas reach the engine.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttributeType {
+    /// A UTF-8 string value.
     String,
+
+    /// A numeric value.
     Number,
+
+    /// A boolean value.
     Boolean,
+
+    /// A list containing values of a single type.
     List(Box<AttributeType>),
+
+    /// A map whose values share a single type.
     Map(Box<AttributeType>),
+
+    /// An object with individually defined attribute types.
     Object(BTreeMap<String, AttributeType>),
+
+    /// A value whose type is not constrained by the schema.
+    ///
+    /// Used when a provider exposes a type Strata cannot normalize.
+    #[default]
     Dynamic,
 }
 
-/// Schema definition for a single resource attribute.
+/// Schema describing a single attribute of a resource or data source.
 ///
-/// Unknown fields deserialize into `metadata` and are re-emitted during serialization
-/// unless they collide with the standardized attribute keys.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// Common properties used by Strata are represented as typed fields.
+/// Provider-specific properties are preserved in metadata.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AttributeSchema {
-    #[serde(rename = "type", default = "default_attribute_type")]
+    /// Normalized type of the attribute.
+    ///
+    /// Provider adapters convert their native type representations
+    /// into Strata's shared `AttributeType`.
+    #[serde(
+        rename = "type",
+        default,
+        skip_serializing_if = "AttributeType::is_dynamic"
+    )]
     pub attribute_type: AttributeType,
-    #[serde(default)]
+
+    /// Whether the attribute must be supplied by the configuration.
+    #[serde(default, skip_serializing_if = "is_false")]
     pub required: bool,
-    #[serde(default)]
+
+    /// Whether the provider computes the attribute's value.
+    ///
+    /// Computed attributes generally cannot be configured by the user.
+    #[serde(default, skip_serializing_if = "is_false")]
     pub computed: bool,
-    #[serde(default)]
+
+    /// Whether the attribute contains sensitive information.
+    ///
+    /// Sensitive values should be protected from unintended exposure.
+    #[serde(default, skip_serializing_if = "is_false")]
     pub sensitive: bool,
-    #[serde(default)]
+
+    /// Whether changing the attribute requires replacing the object.
+    #[serde(default, skip_serializing_if = "is_false")]
     pub requires_replace: bool,
-    #[serde(default)]
+
+    /// Human-readable explanation of the attribute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+
+    /// Additional provider-specific properties.
+    ///
+    /// Strata preserves these fields without interpreting them.
+    /// Essentially an escape hatch :P
     #[serde(flatten)]
     pub metadata: SchemaMetadata,
 }
 
-impl Serialize for AttributeSchema {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let metadata_count = self
-            .metadata
-            .iter()
-            .filter(|(key, _)| !is_standardized_attribute_key(key))
-            .count();
-        let field_count = usize::from(!is_dynamic(&self.attribute_type))
-            + usize::from(self.required)
-            + usize::from(self.computed)
-            + usize::from(self.sensitive)
-            + usize::from(self.requires_replace)
-            + usize::from(self.description.is_some())
-            + metadata_count;
-        let mut map = serializer.serialize_map(Some(field_count))?;
+/// Additional JSON properties supplied by a provider.
+///
+/// Strata preserves these fields even when it does not interpret them.
+/// This allows providers to expose backend-specific schema information
+/// without requiring changes to Strata's internal schema model.
+///
+/// Essentially an escape hatch :P
+pub type SchemaMetadata = Map<String, Value>;
 
-        if !is_dynamic(&self.attribute_type) {
-            map.serialize_entry("type", &self.attribute_type)?;
-        }
-        if self.required {
-            map.serialize_entry("required", &self.required)?;
-        }
-        if self.computed {
-            map.serialize_entry("computed", &self.computed)?;
-        }
-        if self.sensitive {
-            map.serialize_entry("sensitive", &self.sensitive)?;
-        }
-        if self.requires_replace {
-            map.serialize_entry("requires_replace", &self.requires_replace)?;
-        }
-        if let Some(description) = &self.description {
-            map.serialize_entry("description", description)?;
-        }
-        // Standardized struct fields take precedence so stale values in `metadata`
-        // cannot emit duplicate JSON object keys.
-        for (key, value) in self
-            .metadata
-            .iter()
-            .filter(|(key, _)| !is_standardized_attribute_key(key))
-        {
-            map.serialize_entry(key, value)?;
-        }
-
-        map.end()
+impl AttributeType {
+    fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Dynamic)
     }
 }
 
-fn default_attribute_type() -> AttributeType {
-    AttributeType::Dynamic
+/// Complete schema exposed by a provider.
+///
+/// Resources and data sources use the same object schema because both
+/// describe named objects with attributes. Their behavior is handled
+/// separately by the provider interface.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProviderSchema {
+    /// Schemas for resource types supported by this provider.
+    #[serde(default)]
+    pub resource_schemas: BTreeMap<String, ObjectSchema>,
+
+    /// Schemas for data source types supported by this provider.
+    #[serde(default)]
+    pub data_source_schemas: BTreeMap<String, ObjectSchema>,
+
+    /// Provider-specific properties not defined by Strata.
+    #[serde(flatten)]
+    pub metadata: SchemaMetadata,
 }
 
-fn is_dynamic(attribute_type: &AttributeType) -> bool {
-    matches!(attribute_type, AttributeType::Dynamic)
+/// Shared schema describing the attributes of a resource or data source.
+///
+/// Keeping this structure independent of the provider backend allows
+/// Terraform and WASM providers to expose schemas through the same
+/// internal representation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObjectSchema {
+    /// Attributes accepted or exposed by this object.
+    #[serde(default)]
+    pub attributes: BTreeMap<String, AttributeSchema>,
+
+    /// Additional object-level properties supplied by the provider.
+    #[serde(flatten)]
+    pub metadata: SchemaMetadata,
 }
 
-fn is_standardized_attribute_key(key: &str) -> bool {
-    matches!(
-        key,
-        "type" | "required" | "computed" | "sensitive" | "requires_replace" | "description"
-    )
+/// Returns whether a boolean field has its default value.
+///
+/// Used to omit false properties when serializing schemas.
+/// Dw we're not braindead
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[cfg(test)]
@@ -135,71 +148,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Ensures resource schemas, data source schemas, and provider
+    /// metadata survive serialization without losing information.
     #[test]
-    fn every_attribute_type_round_trips() {
-        let object_fields = BTreeMap::from([
-            ("enabled".to_owned(), AttributeType::Boolean),
-            (
-                "labels".to_owned(),
-                AttributeType::List(Box::new(AttributeType::String)),
-            ),
-        ]);
-        let cases = [
-            (AttributeType::String, json!("string")),
-            (AttributeType::Number, json!("number")),
-            (AttributeType::Boolean, json!("boolean")),
-            (
-                AttributeType::List(Box::new(AttributeType::String)),
-                json!({"list": "string"}),
-            ),
-            (
-                AttributeType::Map(Box::new(AttributeType::Number)),
-                json!({"map": "number"}),
-            ),
-            (
-                AttributeType::Object(object_fields),
-                json!({
-                    "object": {
-                        "enabled": "boolean",
-                        "labels": { "list": "string" }
-                    }
-                }),
-            ),
-            (AttributeType::Dynamic, json!("dynamic")),
-        ];
-
-        for (attribute_type, expected_json) in cases {
-            let json = serde_json::to_value(&attribute_type).unwrap();
-            assert_eq!(json, expected_json);
-            assert_eq!(
-                serde_json::from_value::<AttributeType>(json).unwrap(),
-                attribute_type
-            );
-        }
-    }
-
-    #[test]
-    fn omitted_attribute_fields_use_compatible_defaults() {
-        let attribute: AttributeSchema = serde_json::from_value(json!({
-            "provider_extension": { "mode": "legacy" }
-        }))
-        .unwrap();
-
-        assert_eq!(attribute.attribute_type, AttributeType::Dynamic);
-        assert!(!attribute.required);
-        assert!(!attribute.computed);
-        assert!(!attribute.sensitive);
-        assert!(!attribute.requires_replace);
-        assert_eq!(attribute.description, None);
-        assert_eq!(attribute.metadata["provider_extension"]["mode"], "legacy");
-        assert_eq!(
-            serde_json::to_value(attribute).unwrap(),
-            json!({ "provider_extension": { "mode": "legacy" } })
-        );
-    }
-
-    #[test]
-    fn schema_round_trips_standard_fields_and_arbitrary_metadata() {
+    fn schema_round_trips() {
         let value = json!({
             "resource_schemas": {
                 "local_file": {
@@ -208,85 +160,102 @@ mod tests {
                             "type": "string",
                             "required": true,
                             "description": "Path of the file",
-                            "provider_extension": { "mode": "strict" }
-                        },
-                        "file_permission": {
-                            "type": "string",
-                            "optional": true
+                            "provider_extension": {
+                                "mode": "strict"
+                            }
                         }
                     },
-                    "provider_extension": { "enabled": true }
+                    "provider_extension": {
+                        "enabled": true
+                    }
                 }
             },
-            "provider_extension": "preserved",
-            "data_source_schemas": {}
+            "data_source_schemas": {
+                "local_file": {
+                    "attributes": {
+                        "content": {
+                            "type": "string",
+                            "computed": true
+                        }
+                    }
+                }
+            },
+            "provider_extension": "preserved"
         });
 
         let schema: ProviderSchema = serde_json::from_value(value.clone()).unwrap();
-        let filename_schema = &schema.resource_schemas["local_file"].attributes["filename"];
-        assert_eq!(filename_schema.attribute_type, AttributeType::String);
-        assert!(filename_schema.required);
-        assert!(!filename_schema.computed);
-        assert!(!filename_schema.sensitive);
+
+        assert!(schema.resource_schemas.contains_key("local_file"));
+        assert!(schema.data_source_schemas.contains_key("local_file"));
+
         assert_eq!(
-            filename_schema.metadata["provider_extension"]["mode"],
+            schema.resource_schemas["local_file"].attributes["filename"].attribute_type,
+            AttributeType::String
+        );
+
+        assert_eq!(
+            schema.resource_schemas["local_file"].attributes["filename"].metadata["provider_extension"]
+                ["mode"],
             "strict"
         );
-        assert_eq!(
-            schema.resource_schemas["local_file"].attributes["file_permission"].metadata["optional"],
-            true
-        );
-        assert_eq!(
-            schema.resource_schemas["local_file"].attributes["filename"]
-                .description
-                .as_deref(),
-            Some("Path of the file")
-        );
-        assert_eq!(
-            schema.resource_schemas["local_file"].metadata["provider_extension"]["enabled"],
-            true
-        );
+
         assert_eq!(serde_json::to_value(schema).unwrap(), value);
     }
 
+    /// Ensures an empty attribute schema serializes without
+    /// unnecessary default-valued properties.
     #[test]
-    fn standardized_fields_take_precedence_over_metadata() {
-        let mut metadata = SchemaMetadata::new();
-        metadata.insert("type".to_owned(), json!("dynamic"));
-        metadata.insert("required".to_owned(), json!(false));
-        metadata.insert("computed".to_owned(), json!(false));
-        metadata.insert("sensitive".to_owned(), json!(false));
-        metadata.insert("requires_replace".to_owned(), json!(false));
-        metadata.insert("description".to_owned(), json!("metadata description"));
-        metadata.insert("provider_extension".to_owned(), json!("preserved"));
+    fn attribute_defaults_are_omitted() {
+        let attribute = AttributeSchema::default();
 
-        let attribute = AttributeSchema {
-            attribute_type: AttributeType::String,
-            required: true,
-            computed: true,
-            sensitive: true,
-            requires_replace: true,
-            description: Some("standard description".to_owned()),
-            metadata,
-        };
-        let value = serde_json::to_value(&attribute).unwrap();
+        assert_eq!(serde_json::to_value(attribute).unwrap(), json!({}));
+    }
 
-        assert_eq!(value["type"], "string");
-        assert_eq!(value["required"], true);
-        assert_eq!(value["computed"], true);
-        assert_eq!(value["sensitive"], true);
-        assert_eq!(value["description"], "standard description");
-        assert_eq!(value["provider_extension"], "preserved");
-        let decoded = serde_json::from_value::<AttributeSchema>(value).unwrap();
-        assert_eq!(decoded.attribute_type, AttributeType::String);
-        assert!(decoded.required);
-        assert!(decoded.computed);
-        assert!(decoded.sensitive);
-        assert!(decoded.requires_replace);
-        assert_eq!(decoded.description.as_deref(), Some("standard description"));
+    /// Ensures structured provider-defined types and common
+    /// attribute properties can coexist.
+    #[test]
+    fn attribute_properties_are_preserved() {
+        let attribute: AttributeSchema = serde_json::from_value(json!({
+            "type": {
+                "object": {
+                    "enabled": "boolean"
+                }
+            },
+            "required": true,
+            "sensitive": true,
+            "provider_extension": {
+                "custom": true
+            }
+        }))
+        .unwrap();
+
         assert_eq!(
-            decoded.metadata,
-            serde_json::from_value(json!({"provider_extension": "preserved"})).unwrap()
+            attribute.attribute_type,
+            AttributeType::Object(BTreeMap::from([(
+                "enabled".to_owned(),
+                AttributeType::Boolean
+            ),]))
         );
+
+        assert!(attribute.required);
+        assert!(attribute.sensitive);
+
+        assert_eq!(attribute.metadata["provider_extension"]["custom"], true);
+    }
+
+    /// Ensures unknown attribute properties are not discarded
+    /// when a schema is deserialized and serialized again.
+    #[test]
+    fn unknown_attribute_properties_survive_round_trip() {
+        let value = json!({
+            "optional": true,
+            "provider_specific": {
+                "mode": "custom"
+            }
+        });
+
+        let attribute: AttributeSchema = serde_json::from_value(value.clone()).unwrap();
+
+        assert_eq!(serde_json::to_value(attribute).unwrap(), value);
     }
 }

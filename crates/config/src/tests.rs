@@ -51,7 +51,7 @@ fn data_source_results_are_available_to_resource_expressions_on_second_evaluatio
             r#"
 data_source("lookup", "demo", {})
 data_source("lookup", "other", {})
-resource("bucket", "demo", {"name": data["lookup"]["demo"]["id"], "other": data["lookup"]["other"].id})
+resource("bucket", "demo", {"name": lookup.demo.id, "other": lookup.other.id})
 "#,
         );
     let provider = serde_json::from_value::<ProviderSchema>(serde_json::json!({
@@ -86,13 +86,13 @@ resource("bucket", "demo", {"name": data["lookup"]["demo"]["id"], "other": data[
 }
 
 #[test]
-fn global_data_mapping_supports_the_documented_ami_expression() {
+fn provider_type_namespace_supports_data_source_references() {
     let project = TestProject::new();
     project.write(
         "main.strata",
         r#"
 data_source("aws_ami", "ubuntu", {"most_recent": True})
-ami_id = data["aws_ami"]["ubuntu"]["id"]
+ami_id = aws_ami.ubuntu.id
 "#,
     );
     let provider = serde_json::from_value::<ProviderSchema>(serde_json::json!({
@@ -116,7 +116,7 @@ ami_id = data["aws_ami"]["ubuntu"]["id"]
 }
 
 #[test]
-fn data_namespace_reports_unknown_types_names_unresolved_sources_and_missing_attributes() {
+fn provider_type_namespace_reports_unknown_names_unresolved_sources_and_missing_attributes() {
     let project = TestProject::new();
     let provider = serde_json::from_value::<ProviderSchema>(serde_json::json!({
             "data_source_schemas": {"lookup": {"attributes": {"id": {"type": "string", "computed": true}}}}
@@ -126,26 +126,20 @@ fn data_namespace_reports_unknown_types_names_unresolved_sources_and_missing_att
         BTreeMap::from([("test".to_owned(), provider)]),
     );
     for (source, expected) in [
+        ("x = missing.unknown", "Variable `missing` not found"),
+        ("x = lookup.missing", "Unknown instance name `missing`"),
         (
-            "x = data[\"missing\"]",
-            "Unknown data source type `missing`",
+            "data_source(\"lookup\", \"known\", {})\nx = lookup.known",
+            "no attribute `known`",
         ),
         (
-            "x = data[\"lookup\"][\"missing\"]",
-            "Unknown data source name `missing`",
-        ),
-        (
-            "data_source(\"lookup\", \"known\", {})\nx = data[\"lookup\"][\"known\"]",
-            "unresolved",
-        ),
-        (
-            "data_source(\"lookup\", \"known\", {})\nx = data[\"lookup\"][\"known\"][\"missing\"]",
+            "data_source(\"lookup\", \"known\", {})\nx = lookup.known.missing",
             "no attribute `missing`",
         ),
     ] {
         project.write("main.strata", source);
         if source.starts_with("data_source(") {
-            if expected.contains("no attribute") {
+            if expected.contains("missing") {
                 project.write("main.strata", "data_source(\"lookup\", \"known\", {})\n");
                 engine.collect_data_sources().unwrap();
                 engine.set_data_source_results(BTreeMap::from([(
@@ -166,9 +160,9 @@ fn data_namespace_reports_unknown_types_names_unresolved_sources_and_missing_att
 }
 
 #[test]
-fn data_namespace_is_read_only() {
+fn data_is_not_a_global_reference_namespace() {
     let project = TestProject::new();
-    project.write("main.strata", "data[\"lookup\"][\"known\"] = {}\n");
+    project.write("main.strata", "value = data[\"lookup\"]\n");
     let provider = serde_json::from_value::<ProviderSchema>(serde_json::json!({
         "data_source_schemas": {"lookup": {"attributes": {}}}
     }))
@@ -177,6 +171,31 @@ fn data_namespace_is_read_only() {
         &project.0,
         BTreeMap::from([("test".to_owned(), provider)]),
     );
+
+    let error = engine.parse().unwrap_err();
+    assert!(format!("{error:#}").contains("Variable `data` not found"));
+}
+
+#[test]
+fn provider_type_namespace_results_are_read_only() {
+    let project = TestProject::new();
+    project.write(
+        "main.strata",
+        "data_source(\"lookup\", \"known\", {})\nlookup.known.id = \"changed\"\n",
+    );
+    let provider = serde_json::from_value::<ProviderSchema>(serde_json::json!({
+        "data_source_schemas": {"lookup": {"attributes": {}}}
+    }))
+    .unwrap();
+    let engine = StarlarkEngine::with_root_and_providers(
+        &project.0,
+        BTreeMap::from([("test".to_owned(), provider)]),
+    );
+    engine.collect_data_sources().unwrap();
+    engine.set_data_source_results(BTreeMap::from([(
+        "lookup.known".to_owned(),
+        serde_json::json!({"id": "value"}),
+    )]));
     let error = engine.parse().unwrap_err();
     assert!(format!("{error:#}").contains("read-only"));
 }

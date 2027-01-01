@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use strata_core::schema::{
-    AttributeSchema, AttributeType, ProviderSchema, ResourceSchema, SchemaMetadata,
+    AttributeSchema, AttributeType, ObjectSchema, ProviderSchema, SchemaMetadata,
 };
 
 use crate::protocol::generated::{
@@ -53,8 +53,8 @@ pub fn translate_provider_schema(response: &GetProviderSchemaResponse) -> Result
     })
 }
 
-/// Translates a single Terraform block [`Schema`] into a Strata [`ResourceSchema`].
-pub fn translate_schema(schema: &Schema) -> Result<ResourceSchema> {
+/// Translates a single Terraform block [`Schema`] into a Strata [`ObjectSchema`].
+pub fn translate_schema(schema: &Schema) -> Result<ObjectSchema> {
     let block = schema
         .block
         .as_ref()
@@ -142,7 +142,7 @@ pub fn translate_schema(schema: &Schema) -> Result<ResourceSchema> {
     );
     metadata.insert("computed".to_owned(), Value::Bool(block.computed));
 
-    Ok(ResourceSchema {
+    Ok(ObjectSchema {
         attributes,
         metadata,
     })

@@ -88,11 +88,12 @@ fn build_apply_dependency_graph(
     desired: &[ResourceDefinition],
     resources: &[ResourceState],
 ) -> Result<ApplyDependencyGraph> {
-    let desired_order = dependency_order_for_apply(
-        desired
-            .iter()
-            .map(|definition| (&definition.address, definition.depends_on.as_slice())),
-    )?
+    let desired_order = dependency_order_for_apply(desired.iter().map(|definition| {
+        (
+            &definition.definition.address,
+            definition.definition.depends_on.as_slice(),
+        )
+    }))?
     .into_iter()
     .enumerate()
     .map(|(index, address)| (address.0, index))
@@ -103,8 +104,8 @@ fn build_apply_dependency_graph(
         .iter()
         .map(|definition| {
             (
-                definition.address.0.as_str(),
-                definition.depends_on.as_slice(),
+                definition.definition.address.0.as_str(),
+                definition.definition.depends_on.as_slice(),
             )
         })
         .collect();

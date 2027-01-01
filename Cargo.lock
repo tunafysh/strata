@@ -68,6 +68,7 @@ dependencies = [
  "ctor",
  "hashbrown 0.16.1",
  "num-bigint",
+ "serde_json",
 ]
 
 [[package]]

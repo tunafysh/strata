@@ -2,7 +2,8 @@ use std::{future::Future, pin::Pin};
 
 use anyhow::{Result, bail};
 use strata_core::resource::{
-    OperationInput, OperationOutput, ResourceDefinition, ResourceOperation, ResourceState,
+    DataSourceDefinition, OperationInput, OperationOutput, ResourceDefinition, ResourceOperation,
+    ResourceState,
 };
 use strata_provider_runtime::ProviderInstance;
 use strata_provider_terraform::ProviderInstance as TerraformProviderInstance;
@@ -25,12 +26,12 @@ pub trait ProviderOperations: Send {
 
     fn read_data_source<'a>(
         &'a mut self,
-        definition: ResourceDefinition,
+        definition: DataSourceDefinition,
     ) -> Pin<Box<dyn Future<Output = Result<ResourceState>> + Send + 'a>> {
         Box::pin(async move {
             bail!(
                 "provider does not support data sources ({})",
-                definition.resource_type.0
+                definition.definition.resource_type.0
             )
         })
     }
@@ -80,7 +81,7 @@ fn drain_terraform_diagnostics(
 impl ProviderOperations for ProviderInstance {
     fn read_data_source<'a>(
         &'a mut self,
-        definition: ResourceDefinition,
+        definition: DataSourceDefinition,
     ) -> Pin<Box<dyn Future<Output = Result<ResourceState>> + Send + 'a>> {
         Box::pin(async move { ProviderInstance::read_data_source(self, definition).await })
     }
@@ -103,12 +104,12 @@ impl ProviderOperations for ProviderInstance {
 impl ProviderOperations for TerraformProviderInstance {
     fn read_data_source<'a>(
         &'a mut self,
-        definition: ResourceDefinition,
+        definition: DataSourceDefinition,
     ) -> Pin<Box<dyn Future<Output = Result<ResourceState>> + Send + 'a>> {
         Box::pin(async move {
             let sensitive_values = sensitive_values_from_attributes(
-                &definition.attributes,
-                &definition.sensitive_attributes,
+                &definition.definition.attributes,
+                &definition.definition.sensitive_attributes,
             );
             let result = TerraformProviderInstance::read_data_source(self, &definition).await;
             drain_terraform_diagnostics(self, &sensitive_values);

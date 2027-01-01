@@ -20,6 +20,17 @@ pub struct Capabilities {
     pub process: bool,
 }
 
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            filesystem: true,
+            network: true,
+            environment: true,
+            process: false,
+        }
+    }
+}
+
 /// Three-part provider identity formatted as `registry/author/name`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ProviderAddress {
@@ -31,17 +42,23 @@ pub struct ProviderAddress {
 impl FromStr for ProviderAddress {
     type Err = anyhow::Error;
 
+    /// Could i use a Vector here? yes. did i? no.
     fn from_str(value: &str) -> Result<Self> {
-        let parts: Vec<&str> = value.split('/').collect();
+        let mut parts = value.split('/');
 
-        if parts.len() != 3 {
+        let (Some(registry), Some(author), Some(name)) = (parts.next(), parts.next(), parts.next())
+        else {
             bail!("Invalid provider address: {value}");
+        };
+
+        if parts.next().is_some() {
+            bail!("Invalid provider address: {value}. You added too many slashes.");
         }
 
         Ok(Self {
-            registry: parts[0].to_owned(),
-            author: parts[1].to_owned(),
-            name: parts[2].to_owned(),
+            registry: registry.to_owned(),
+            author: author.to_owned(),
+            name: name.to_owned(),
         })
     }
 }
@@ -52,7 +69,7 @@ impl std::fmt::Display for ProviderAddress {
     }
 }
 
-/// Sana alkış yok, anca finger snap.
+/// Sana alkış yok, anca finger snap. - manifest
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
